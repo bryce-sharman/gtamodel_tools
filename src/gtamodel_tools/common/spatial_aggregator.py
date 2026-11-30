@@ -3,7 +3,8 @@ import geopandas as gpd
 import numpy as np
 from numpy.typing import ArrayLike
 import pandas as pd
-from typing import Dict, Hashable, List
+from pandas.api.types import is_numeric_dtype
+from typing import Hashable
 
 class SpatialAggregator(ABC):
     @abstractmethod
@@ -26,6 +27,12 @@ class SpatialAggregator(ABC):
     def name(self) -> Hashable:
         """ Returns the spatial aggregator name."""
         pass
+
+    @property
+    @abstractmethod
+    def index(self) -> pd.Index:
+        """ Returns mapping index. """
+        pass
 class ModelRegionSpatialAggregator(SpatialAggregator):
     REGION_ID = "model_region"
     def __init__(self, name, ids, **_unused):
@@ -35,8 +42,9 @@ class ModelRegionSpatialAggregator(SpatialAggregator):
                 "and `ids` parameters."
             )
         index = pd.Index(ids, dtype=np.uint32)
-        self._spatial_aggregation = pd.Series(
+        s = pd.Series(
             index=index, data=self.REGION_ID, name=name)
+        self._spatial_aggregation = s.sort_index()
         
     @property
     def mapping(self) -> pd.Series:
@@ -48,6 +56,10 @@ class ModelRegionSpatialAggregator(SpatialAggregator):
     @property
     def name(self) -> Hashable:
         return self._spatial_aggregation.name
+    
+    @property
+    def index(self) -> pd.Index:
+        return self._spatial_aggregation.index
 
 class OneLevelMappingSpatialAggregator(SpatialAggregator):
     def __init__(self, name, lvl1_mapping, **_unused):
@@ -56,9 +68,10 @@ class OneLevelMappingSpatialAggregator(SpatialAggregator):
                 "OneLevelMappingSpatialAggregator must be defined using `name` "
                 "and `lvl1_mapping` parameters."
             )
-        # taz_mapping can be either a Dict or a pandas Series, convert to Series
-        self._spatial_aggregation = pd.Series(lvl1_mapping)
-        self._spatial_aggregation.name = name
+        # taz_mapping can be either a dict or a pandas Series, convert to Series
+        s = pd.Series(lvl1_mapping, name=name)
+        s.index = s.index.astype(np.uint32)
+        self._spatial_aggregation = s.sort_index()
 
     @property
     def mapping(self) -> pd.Series:
@@ -72,6 +85,10 @@ class OneLevelMappingSpatialAggregator(SpatialAggregator):
     @property
     def name(self) -> Hashable:
         return self._spatial_aggregation.name
+
+    @property
+    def index(self) -> pd.Index:
+        return self._spatial_aggregation.index
 
 class TwoLevelMappingSpatialAggregator(SpatialAggregator):
     def __init__(self, name, lvl1_mapping, lvl2_mapping, **_unused):
@@ -79,14 +96,14 @@ class TwoLevelMappingSpatialAggregator(SpatialAggregator):
             raise AttributeError(
                 "TwoLevelMappingSpatialAggregator must be defined using "
                 "'name', 'lvl1_mapping' and 'lvl2_mapping' parameters.")
-        # lvl1_mapping and lvl2_mapping can be either a Dict or a 
+        # lvl1_mapping and lvl2_mapping can be either a dict or a 
         # pandas Series, convert to Series
         lvl1_mapping = pd.Series(lvl1_mapping)
         lvl2_mapping = pd.Series(lvl2_mapping)
-        s = pd.Series(lvl1_mapping)
+        s = pd.Series(lvl1_mapping, name=name)
         s2 = s.map(lvl2_mapping)
-        s2.name = name
-        self._spatial_aggregation = s2
+        s2.index = s2.index.astype(np.uint32)
+        self._spatial_aggregation = s2.sort_index()
 
     @property
     def mapping(self) -> pd.Series:
@@ -101,6 +118,10 @@ class TwoLevelMappingSpatialAggregator(SpatialAggregator):
     def name(self) -> Hashable:
         return self._spatial_aggregation.name
 
+    @property
+    def index(self) -> pd.Index:
+        return self._spatial_aggregation.index
+    
 class CustomRangesSpatialAggregator(SpatialAggregator):
     def __init__(self, name, ids, ranges, **_unused):
         if name is None or ids is None or ranges is None:
@@ -109,13 +130,19 @@ class CustomRangesSpatialAggregator(SpatialAggregator):
                 "`ids` and `ranges` parameters."
             )
         index = pd.Index(ids, dtype=np.uint32)
-        s = pd.Series(index=index, data="", name=name)
+        s = pd.Series(
+            index=index, data=None, name=name, dtype=type(ranges[0][0])
+        )
         for r0, r1, r2 in ranges:
             r_label = r0
             r_min = r1
             r_max = r2
             fltr = (index>=r_min) & (index < r_max)
             s.loc[fltr] = r_label
+        s = s.sort_index()
+        # Convert to int if possible
+        if is_numeric_dtype(s) and s.equals(s.round(0)):
+            s = s.astype(np.int64)
         self._spatial_aggregation = s
 
     @property
@@ -131,6 +158,10 @@ class CustomRangesSpatialAggregator(SpatialAggregator):
     def name(self) -> Hashable:
         return self._spatial_aggregation.name
 
+    @property
+    def index(self) -> pd.Index:
+        return self._spatial_aggregation.index
+    
 class ShapefileSpatialAggregator(SpatialAggregator):
     def __init__(self, name, points, areas, **_unused):
         if not isinstance(points, gpd.GeoDataFrame) or not \
@@ -152,6 +183,8 @@ class ShapefileSpatialAggregator(SpatialAggregator):
             points2 = points2.loc[~points2.index.duplicated(keep='first')]
         self._spatial_aggregation = points2[name]
         self._spatial_aggregation.name = name
+        self._spatial_aggregation.index = \
+            self._spatial_aggregation.index.astype(np.uint32)
 
     @property
     def mapping(self) -> pd.Series:
@@ -166,6 +199,11 @@ class ShapefileSpatialAggregator(SpatialAggregator):
     def name(self) -> Hashable:
         return self._spatial_aggregation.name
 
+    @property
+    def index(self) -> pd.Index:
+        return self._spatial_aggregation.index
+    
+
 spatial_aggregators = {
     "model_region": ModelRegionSpatialAggregator,
     "one_level_mapping": OneLevelMappingSpatialAggregator,
@@ -177,10 +215,10 @@ spatial_aggregators = {
 def create_spatial_aggregator(
         aggregation_type: str, 
         name: str, 
-        ids: pd.Series | pd.Index | List | None = None, 
-        lvl1_mapping: Dict | pd.Series | None = None, 
-        lvl2_mapping: Dict | pd.Series | None = None, 
-        ranges: List | None = None, 
+        ids: pd.Series | pd.Index | list | None = None, 
+        lvl1_mapping: dict | pd.Series | None = None, 
+        lvl2_mapping: dict | pd.Series | None = None, 
+        ranges: list | None = None, 
         points: gpd.GeoDataFrame | None = None, 
         areas: gpd.GeoDataFrame | None = None, 
         ) -> type[SpatialAggregator]:
@@ -190,9 +228,10 @@ def create_spatial_aggregator(
     aggregation_type: str
         Must be one of: ["model_region", "one_level_mapping",  
             "two_level_mapping", "custom_ranges", "shapefile"]
-    name: str
+    name:
         Name to call the spatial aggregator
-    tazs: List of traffic analysis zone IDs. Used for 'zone', 
+    tazs: 
+        List of traffic analysis zone IDs. Used for 'zone', 
         'model_region' and 'custom_ranges' aggregation type.
     lvl1_mapping: 
         Direct mapping between to desired aggregation regions. 
@@ -201,8 +240,8 @@ def create_spatial_aggregator(
         Two-level mapping to desired aggregation regions. (e.g. zone 
         to super-zone, then super-zone to final regions).
         Used for "two_level_mapping" aggregation type.
-    ranges: list of tuples defined ranges
-        each tuple is defined as:
+    ranges: 
+        List of tuples defined ranges. Each tuple is defined as:
             label: aggregation region label
             range_min: lower value in the range, inclusive
             range_max: uppder value in the range, exclusive
@@ -237,34 +276,35 @@ def create_spatial_aggregator(
 
 def summarize_table_with_spatial_aggregation(    
         df: pd.DataFrame,
-        values: str | List[str],
-        geom_id: str | List[str],
-        spatial_aggregations: type[SpatialAggregator] | None | bool | List[
+        values: str | list[str],
+        geom_id: str | list[str],
+        spatial_aggregations: type[SpatialAggregator] | None | bool | list[
             type[SpatialAggregator] | None | bool] , 
-        crosstabs: str | List[str] | None = None,
-        crosstab_segments: Dict | List[Dict] | None = None
+        crosstabs: str | list[str] | None = None,
+        crosstab_segments: dict | list[dict] | None = None
     ) -> pd.DataFrame | pd.Series:
     """ Applies creates summary for table given spatial aggrgations(s).
 
     Args:
-        df: panadas.DataFrame 
+        df:
             Data on which to apply spatial aggregation
-        values: str, list[str]
+        values: 
             Mathematical expression to be evaluated, will be calculated 
             using pd.eval.
-        geom_id: str or List[str]
+        geom_id: 
             Column name or list of column names to use for the geometries 
             to be aggregated.
-        spatial_aggregations: Subclass of SpatialAggregator, or List of
-            spatial aggregators or None. A list can be provided to denote
+        spatial_aggregations: 
+            SpatialAggregator object or list of SpatialAggregator objects to.
+            apply. A list can be provided to denote
             multiple aggregation summaries.  If None (or any level in a list 
             is None), then that level is output at the TAZ level. If any level 
             in a list is False, then this will not be included in summary  
             aggregation. Cannot be False for a single-level aggregation.
-        crosstabs: str or List[str]
+        crosstabs: 
             Column or list of columns to be used to used create 
             cross-tabulations tables.
-        crosstab_segments: Dict or List[dict] 
+        crosstab_segments: 
             Define crosstab segmentation.
 
     Returns:
@@ -361,7 +401,7 @@ def create_integer_crosstab_segment_dict(
         max_value: int, 
         prefix: str='',
         suffix: str=''
-    ) -> Dict:
+    ) -> dict:
     """ Create a crosstab_segmentation dictionary for integer values.
     
     Args:

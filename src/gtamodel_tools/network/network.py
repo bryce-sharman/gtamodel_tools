@@ -16,18 +16,20 @@ import numpy as np
 from os import PathLike
 import pandas as pd
 from pathlib import Path
-from shapely import Polygon
-from typing import Dict, List, Self, Type
+from shapely import Point, Polygon
+from typing import Self, Type
 
-from gtamodel_tools.common.gis import calc_linestring_orientation
-import gtamodel_tools.common.spatial_aggregator as sa
+from gtamodel_tools.common.gis import calculate_direction
+from gtamodel_tools.common.screenlines import read_screenlines
+from gtamodel_tools.common.spatial_aggregator import create_spatial_aggregator
+from gtamodel_tools.common.spatial_aggregator import SpatialAggregator
 from gtamodel_tools.config import Config
 from gtamodel_tools.network.read_emme_network import read_nwp_base_network, \
     merge_attributes, read_nwp_node_attributes, read_nwp_link_attributes, \
     read_nwp_traffic_results, read_nwp_transit_vehicles, \
     read_nwp_transit_network, read_nwp_transit_line_attributes, \
     read_nwp_transit_segment_results
-
+from gtamodel_tools.enums.common import GPD_GEOM_COL
 
 idx = pd.IndexSlice
 
@@ -41,37 +43,35 @@ class Network(object):
             Stored post-processsing configuration.
         start_time: int | None
             Start time of the network assignment_period in minutes after 
-            midnight. Is None if network does not have auto or transit 
-            assignment results. Default is None.
+            midnight. This is needed period-level transit summaries.
+            Default is None.
         end_time: int | None
             End time of the network assignment_period in minutes after 
-            midnight. Is None if network does not have auto or transit 
-            assignment results. Default is None.
+            midnight. This is needed period-level transit summaries. 
+            Default is None.
         auto_phf: float | None
             Auto peak-hour factor. Is None if network does not have auto 
             assignment results. Default is None.
-        transit_phf: float | None
-            Transit peak-hour factor. Is None if network does not have transit 
-            assignment results. Default is None.
+
     """
 
     def __init__(
             self, 
             config: Config, 
+            *,
             start_time: int|None=None, 
             end_time: int|None=None,
             auto_phf: float|None=None,
-            transit_phf: float|None=None
             ) -> None:
 
         # The following attributes are defined directly in the config file
         self.network_crs = config.network_crs
         self.grid_offset = config.grid_offset
         self.automode_id = config.automode_id
-        self.link_freeflow_speed_col = config.link_freeflow_speed_col
-        self.link_lane_capacity_col = config.link_lane_capacity_col
+        self.lk_ffspeed_col = config.link_freeflow_speed_col
+        self.lk_lanecap_col = config.link_lane_capacity_col
         self.time_periods = config.time_periods
-        self.link_classification_defs = config.link_classification_defs
+        self.link_cldefs = config.link_classification_defs
         self.zone_range_defs = config.zone_ranges
         self.node_range_defs = config.node_ranges
         self.transit_operator_regexprs = config.transit_operator_regexprs
@@ -83,14 +83,15 @@ class Network(object):
         self.start_time = start_time
         self.end_time = end_time
         self.auto_phf = auto_phf
-        self.transit_phf = transit_phf
 
-        self.station_name_col = 'stn'
         self.geometry_col = 'geometry'
 
+        # Column to store link classification
+        self.linkclass = 'link_class'
         # Column to store cartesian directions, used to match validation counts
         self.link_dir_col = 'link_dir' 
-
+        # Column to store counts station name
+        self.station_name_col = 'stn'
         # Define temporary column names
         self.expr_colname = '_eval_'
         self.fltr_colname = '_filtered_'
@@ -109,33 +110,56 @@ class Network(object):
             self,
             nwp_fp: str | PathLike,
             *,
-            node_attributes: str | List[str] | None = None,
-            link_attributes: str |  List[str] | None = None,
-            tline_attributes: str | List[str] | None = None
+            node_attributes: str | list[str] | None = None,
+            link_attributes: str |  list[str] | None = None,
+            tline_attributes: str | list[str] | None = None
         ) -> None:
         """ Read Emme network from TMG's nwp file format.
         
         Args:
-            nwp_fp: str | PathLike
+            nwp_fp:
                 Path to network package (.nwp) containing network and
                 (optionally) results.
-            coding_standard: str
-                Currently must be one of ['ncs11', 'ncs16', 'ncs22']
-            node_attributes: str | List[str] | None = None
+            node_attributes:
                 Node extra attributes to import. If None will import all node 
-                extra attributes. To skip node extra attribute imports, set to [].
-                Default is None
-            link_attributes: str |  List[str] | None = None
+                extra attributes. To skip node extra attribute imports, 
+                set to []. Default is None.
+            link_attributes: 
                 Link extra attributes to import. If None will import all link 
-                extra attributes. To skip link extra attribute imports, set to []
-                Default is None
-            tline_attributes: str | List[str] | None = None
+                extra attributes. To skip link extra attribute imports, 
+                set to []. Default is None.
+            tline_attributes:
                 Transit line extra attributes to import. If None will import all 
-                transit line extra attributes. To skip node transit line attribute 
-                imports, set to []. Default is None
+                transit line extra attributes. To skip node transit line 
+                attribute imports, set to []. Default is None.
 
-        
+        Notes:
+            Note that transit segment extra attributes are current not imported.
+
         """
+        if self.network_crs is None:
+            raise RuntimeError(
+                "Network CRS must be defined in config to read network."
+            )
+        if self.grid_offset is None:
+            raise RuntimeError(
+                "Grid offset must be defined in config to read network."
+            )
+        if self.automode_id is None:
+            raise RuntimeError(
+                "Automode ID must be defined in config to read network."
+            )
+        if self.lk_ffspeed_col is None:
+            raise RuntimeError(
+                "Link freeflow speed column must be defined in config "
+                "to read network."
+            )
+        if self.lk_lanecap_col is None:
+            raise RuntimeError(
+                "Link lane capacity column must be defined in config to "
+                "read network."
+            )
+
         linkcols_rename = {'data1': 'ul1', 'data2': 'ul2', 'data3': 'ul3'}
         tlinecols_rename = {'data1': 'ut1', 'data2': 'ut2', 'data3': 'ut3'}
         tsegcols_rename = {'data1': 'uS1', 'data2': 'uS2', 'data3': 'uS3'}
@@ -193,46 +217,46 @@ class Network(object):
 
 
         # Set Emme-specific column names
-        self.nodeid_col = 'node'
-        self.node_is_centroid_col = 'is_centroid'
-        self.link_fromnode_col = 'inode'
-        self.link_tonode_col = 'jnode'
-        self.link_length_col = 'length'
-        self.link_allowed_modes_col = 'modes'
-        self.link_numlanes_col = 'lanes'
-        self.link_auto_capacity_col = 'auto_capacity'
-        self.links[self.link_auto_capacity_col] = \
-            self.links[self.link_numlanes_col] \
-                * self.links[self.link_lane_capacity_col]
-        self.link_auto_volume_col = 'auto_volume'
-        self.link_additional_volume_col = 'additional_volume'
-        self.link_total_volume_col = 'traffic_volume'
-        self.link_auto_travel_time_col = 'auto_time'
+        self.ndid_col = 'node'
+        self.nd_iscentroid_col = 'is_centroid'
+        self.lk_fnode_col = 'inode'
+        self.lk_tnode_col = 'jnode'
+        self.lk_len_col = 'length'
+        self.lk_modes_col = 'modes'
+        self.lk_nlanes_col = 'lanes'
+        self.lk_autocap_col = 'auto_capacity'
+        self.links[self.lk_autocap_col] = \
+            self.links[self.lk_nlanes_col] \
+                * self.links[self.lk_lanecap_col]
+        self.lk_autovol_col = 'auto_volume'
+        self.lk_addvolume_col = 'additional_volume'
+        self.lk_totvol_col = 'traffic_volume'
+        self.lk_autottime_col = 'auto_time'
         self.traffic_results_cols = \
             ['auto_volume', 'additional_volume', 'auto_time']
 
         # Transit columns
         self.toperator = "operator"
-        self.tvehs_veh_col = 'veh'
-        self.tline_mode_col = 'mode'
-        self.tline_line_col = 'line'
-        self.tseg_loop_col = 'loop'
-        self.tline_headway_col = 'headway'
-        self.tsegment_boardings_col = 'boardings'
-        self.tsegment_alightings_col = 'alightings'
-        self.tsegments_volume_col = 'volume'
+        self.tv_veh_col = 'veh'
+        self.tl_mode_col = 'mode'
+        self.tl_line_col = 'line'
+        self.ts_loop_col = 'loop'
+        self.tl_hdw_col = 'headway'
+        self.ts_board_col = 'boardings'
+        self.ts_alight_col = 'alightings'
+        self.ts_vol_col = 'volume'
         self.transit_results_cols  = ['boardings', 'alightings', 'volume']
-        self.tveh_totalcapacity_col = 'total_capacity'
+        self.tv_vcap_col = 'total_capacity'
 
         if self.has_traffic_results:
-            self.links[self.link_total_volume_col] = \
-                self.links[self.link_auto_volume_col] \
-                    + self.links[self.link_additional_volume_col]
+            self.links[self.lk_totvol_col] = \
+                self.links[self.lk_autovol_col] \
+                    + self.links[self.lk_addvolume_col]
 
         # These are used when collapsing a transit hypernetwork
         self.base_node_col = 'base_node'
-        self.base_fromnode_col = 'base_fromnode'
-        self.base_tonode_col = 'base_tonode'
+        self.base_fnode_col = 'base_fromnode'
+        self.base_tnode_col = 'base_tonode'
         print('  Applying link classifications.')
         self.apply_link_classification()
         print('  Calculating link cartesian directions.')
@@ -249,10 +273,10 @@ class Network(object):
             zone_ranges = []
             for k, v in self.zone_range_defs.items():
                 zone_ranges.append([k, v['min'], v['max']])
-            self.zone_ranges = sa.create_spatial_aggregator(
+            self.zone_ranges = create_spatial_aggregator(
                 'custom_ranges', 
                 ranges=zone_ranges,
-                ids=self.nodes.loc[self.nodes[self.node_is_centroid_col]].index,
+                ids=self.nodes.loc[self.nodes[self.nd_iscentroid_col]].index,
                 name='zone_ranges'
             )
 
@@ -261,22 +285,22 @@ class Network(object):
             node_ranges = []
             for k, v in self.node_range_defs.items():
                 node_ranges.append([k, v['min'], v['max']])
-            self.node_ranges = sa.create_spatial_aggregator(
+            self.node_ranges = create_spatial_aggregator(
                 'custom_ranges', 
                 ranges=node_ranges,
                 ids=self.nodes.index,
                 name='node_ranges'
             )
 
+
     def apply_link_classification(self):
         """ 
         Add link classification column, as defined in network coding standard
         to links table. 
         """
-        if self.link_classification_defs is not None:
-            self.linkclass = 'link_class'
+        if self.link_cldefs is not None:
             self.links[self.linkclass] = ''
-            for k, v in self.link_classification_defs.items():
+            for k, v in self.link_cldefs.items():
                 fltr = self.links[v['attr']].isin(v['values'])
                 self.links.loc[fltr, self.linkclass] = k  
 
@@ -287,35 +311,39 @@ class Network(object):
         perceived north direction in the region. This offset is defined
         in the network coding standard. 
         """
+        def calc_link_direction_(row):
+            frompt = Point(row.geometry.coords[0])
+            topt = Point(row.geometry.coords[-1])
+            return calculate_direction(frompt, topt, self.grid_offset)
+
         self.links[self.link_dir_col] = self.links.apply(
-            lambda x: calc_linestring_orientation(
-                x[self.geometry_col], self.grid_offset, 'cartesian'), axis=1)
+            lambda x: calc_link_direction_(x), axis=1)
 
     def apply_transit_operator(self):
         """ 
         Apply the operator regex, defined in the enumeration,to append
         the transit operator to the transit lines and transit segments tables.
         """
-        tlines_index = self.tlines.index
-        tsegments_index = self.tsegments.index.get_level_values(0)
-        self.tlines[self.toperator] = ''
-        self.tsegments[self.toperator] = ''
-        for operator, regex_expr in self.transit_operator_regexprs.items():
-            fltr = tlines_index.str.match(regex_expr)
-            self.tlines.loc[fltr, self.toperator] = operator
-            fltr = tsegments_index.str.match(regex_expr)
-            self.tsegments.loc[fltr, self.toperator] = operator
+        if self.transit_operator_regexprs is not None:
+            tlines_index = self.tlines.index
+            tsegments_index = self.tsegments.index.get_level_values(0)
+            self.tlines[self.toperator] = ''
+            self.tsegments[self.toperator] = ''
+            for operator, regex_expr in self.transit_operator_regexprs.items():
+                fltr = tlines_index.str.match(regex_expr)
+                self.tlines.loc[fltr, self.toperator] = operator
+                fltr = tsegments_index.str.match(regex_expr)
+                self.tsegments.loc[fltr, self.toperator] = operator
 
     def filter_link_connectors(self):
         """ Returns copy of links table with connectors removed"""
-        fltr_inode_is_cntrd = self.links.index.get_level_values(
-            self.link_fromnode_col).isin(self.zone_ranges.mapping.index)
-        fltr_jnode_is_cntrd = self.links.index.get_level_values(
-            self.link_tonode_col).isin(self.zone_ranges.mapping.index)
-        return self.links.loc[
-            (~fltr_inode_is_cntrd) & (~fltr_jnode_is_cntrd)].copy()
-
-
+        centroids = self.nodes.loc[self.nodes['is_centroid']].index
+        links = self.links.copy().reset_index()
+        links = links.loc[
+            ~links[self.lk_fnode_col].isin(centroids) & 
+            ~links[self.lk_tnode_col].isin(centroids)
+        ]
+        return links.set_index([self.lk_fnode_col, self.lk_tnode_col])
 
 #region Auto traffic summary methods
     def summarize_link_attributes(
@@ -325,7 +353,7 @@ class Network(object):
             *,
             filter_expression: str | None = None,
             congested_threshold: float | None = None,
-            node_aggregation: Type[sa.SpatialAggregator] | None = None,
+            node_aggregation: Type[SpatialAggregator] | None = None,
             aggregate_on_node: str | None = None,
             segment_by_linkclass: bool | None = None,
         ) -> float | pd.DataFrame:
@@ -349,17 +377,17 @@ class Network(object):
                 segment by region. Default is None.
             aggregate_on_node: Used if node_aggregation is defined.
                 Must either match the from-node or to-node column in the 
-                links table. If not defined, then will be set to the 
-                from-node column in the links table.
+                links table (inode or jnode for Emme networks). If not defined, 
+                then will be set to the from-node column in the links table.
             segment_by_linkclass: bool
                 If True, additionally segment VKT by link classification.
         """
 
         # Lookup the expression
         if summary == 'length':
-            expression = self.link_length_col
+            expression = self.lk_len_col
         elif summary == 'lane_length':
-            expression = f'{self.link_length_col} * {self.link_numlanes_col}'
+            expression = self.lane_length_expr
         elif summary == 'vkt':
             expression = self.traffic_vkt_expr
         elif summary == 'vht':
@@ -377,23 +405,24 @@ class Network(object):
                 filter_expression = cong_fltr_expr
         # See if we need traffic results and don't have them.
         if not self.has_traffic_results:
-            if self._test_attrs_in_expression(expression, self.traffic_results):
+            if self._test_attrs_in_expression(
+                    expression, self.traffic_results_cols):
                 raise RuntimeError(self.err_msg_no_traffic_results)
             if self._test_attrs_in_expression(
-                    filter_expression, self.traffic_results):
+                    filter_expression, self.traffic_results_cols):
                 raise RuntimeError(self.err_msg_no_traffic_results)
 
         # Set cross-tab columns, either by link facility type
         # and/or node aggregation.
         if node_aggregation is not None:
             if aggregate_on_node == None:
-                aggregate_on_node = self.link_fromnode_col
+                aggregate_on_node = self.lk_fnode_col
             elif aggregate_on_node not in [
-                    self.link_fromnode_col, self.link_tonode_col]:
+                    self.lk_fnode_col, self.lk_tnode_col]:
                 raise ValueError(
                     f"Invalid parameter 'aggregate_on_node'. Must be either "
-                    f"{self.link_fromnode_col} or {self.link_tonode_col}")
-            aggr_colname = node_aggregation.mapping.name
+                    f"{self.lk_fnode_col} or {self.lk_tnode_col}")
+            aggr_colname = node_aggregation.name
             crosstab_columns = [aggr_colname]
         else:
             crosstab_columns = []
@@ -440,20 +469,15 @@ class Network(object):
                 return final.unstack(fill_value=0)  # unstack last level
 
     def summarize_traffic_across_screenlines(
-            self, 
-            screenlines: gpd.GeoDataFrame) -> pd.DataFrame:
+            self, screenlines_fp: PathLike, index_col: str
+        ) -> pd.DataFrame:
         """ Summarize traffic volumes and capacity across screenlines:
     
         Args:
-            screenlines: gpd.GeoDataFrame with one row per screenline.
-                This GeoDataFrame is expected to have the following format:
-                - Index is cthe screenline name 
-                - geometry column is a LineString that defines the screenline
-                - Four columns: Equiv_NB, Equiv_Eb, Equiv_SB, Equiv_WB, which
-                  apply a direction label to links, based on their cartesian
-                  angle ('NB', 'EB', 'SB', 'WB', respectively). For example,
-                  if 'Equiv_NB' is set to 'C1', then all NB links are marked
-                  as being in the direction 'C1'.
+            screenlines_fp: Path to shapefile, or equivalent
+            index_col: column in geospatial data containing the 
+                screenlines names.
+
         Returns:
             pd.DataFrame
                 Outputs one row per combination of screenline and direction
@@ -467,64 +491,73 @@ class Network(object):
                     - 'traffic_vol': auto + additional volumes
     
         """
-        screenlines = screenlines.to_crs(self.links.crs)
+        screenlines = read_screenlines(screenlines_fp, index_col)
+        screenlines = screenlines.to_crs(self.network_crs)
 
-        # Filter out the connectors
+        # Filter out the connectors and non-auto links
         links = self.filter_link_connectors()
+        fltr = links[self.lk_modes_col].str.contains(self.automode_id)
+        links = gpd.GeoDataFrame(links.loc[fltr])  # keep typehinting happy
 
-        # Remove non-auto-links
-        fltr = links[self.link_allowed_modes_col].str.contains(self.automode_id)
-        links = links.loc[fltr]
         summary_columns = ['n_links', 'n_lanes', 'capacity']
         aggr_dict = {
-            self.link_numlanes_col: ['count', 'sum'],       
-            self.link_auto_capacity_col: 'sum',
+            self.lk_nlanes_col: ['count', 'sum'],       
+            self.lk_autocap_col: 'sum',
         }
         if self.has_traffic_results:
-            aggr_dict[self.link_auto_volume_col] = 'sum'
-            aggr_dict[self.link_additional_volume_col] = 'sum'
-            aggr_dict[self.link_total_volume_col] = 'sum'
             summary_columns.extend([
                 'auto_vol', 'additional_vol', 'traffic_vol'])
+            aggr_dict[self.lk_autovol_col] = 'sum'
+            aggr_dict[self.lk_addvolume_col] = 'sum'
+            aggr_dict[self.lk_totvol_col] = 'sum'
 
         # Because links can be defined in multiple screenlines, links are
-        # matched one-by-one to each screenline.
+        # matched one-by-one to each screenline. The final step is to concat
+        # all the individual screenlines together.
         screenlines_list = []
         for scrnln_name, scrnln_def in screenlines.iterrows():
             scrnln_gdf = gpd.GeoDataFrame(
                 index=[scrnln_name],
                 geometry=[scrnln_def.geometry],
-                crs=self.links.crs
+                crs=self.network_crs
             )
             links2 = links.sjoin(scrnln_gdf)
+            equiv_dir = {
+                'NB': scrnln_def['EquivNB'], 
+                'EB': scrnln_def['EquivEB'],
+                'SB': scrnln_def['EquivSB'],
+                'WB': scrnln_def['EquivWB']
+            }
+            links2['equiv_linkdir'] = links2[self.link_dir_col].map(equiv_dir)
             scrnln_summary = links2.groupby(
-                ['index_right', self.link_dir_col]).agg(aggr_dict)
+                ['index_right', 'equiv_linkdir']).agg(aggr_dict)
             scrnln_summary.columns = summary_columns
             scrnln_summary.index.names = ['screenline', 'dir']
             scrnln_summary.columns.name = 'measure'
-            # Apply direction mappings
-            scrnln_summary = scrnln_summary.reset_index()
-            mapping_dict = {
-                'NB': scrnln_def['Equiv_NB'], 
-                'EB': scrnln_def['Equiv_EB'],
-                'SB': scrnln_def['Equiv_SB'],
-                'WB': scrnln_def['Equiv_WB']
-            }
-            scrnln_summary['dir'] = scrnln_summary['dir'].map(mapping_dict)
-            scrnln_summary = scrnln_summary.groupby(['screenline', 'dir']).sum()
+            scrnln_summary = scrnln_summary.groupby(
+                level=['screenline', 'dir']).sum()
             if len(scrnln_summary) > 2:
                 print(f'More than 2 directions produced '
                       f'for screenline {scrnln_name}.')
                 print('These are the links matched to this screenline:')
-                print(links2[['link_dir']])
+                print(links2[[self.link_dir_col]])
             screenlines_list.append(scrnln_summary)
-        return pd.concat(screenlines_list, axis=0)
+        final = pd.concat(screenlines_list, axis=0)
+        final['vcr'] = final['traffic_vol'] / final['capacity']
+        return final
     
-    def output_traffic_results_at_countposts(self) -> pd.DataFrame:
+    def output_traffic_results_at_countposts(
+            self, max_distance: float=100.0, tol: float=0.1) -> pd.DataFrame:
         """ 
         Outputs auto, additional volume and total volume at countposts,
         which are defined in the configuration file.
 
+        Args:
+            max_distance: maximum search distance in metres
+                Default is 100 metres.
+            tol: threshold at which to match additional links to a countpost
+                in metres. Default is 0.1 metres.
+                
         Returns:
             pandas DataFrame:
                 - MultiIndex is the countpost description and direction
@@ -532,360 +565,195 @@ class Network(object):
                     auto volume, additional volume, total volume, link 
                     capacity and V/C ratio.
         """
+
         countposts = self.traffic_countposts
-        if countposts is None:
+        if self.traffic_countposts is None:
             raise RuntimeError(
                 "No traffic countposts defined in the configuration file.")
-        countposts = countposts.to_crs(self.links.crs)
-
+        countposts = self.traffic_countposts.to_crs(self.network_crs)
         countposts_col = 'countpost'
+
         # Filter out connectors and non-auto links
         links = self.filter_link_connectors()
-        auto_filter = links[self.link_allowed_modes_col].str.contains(
+        auto_filter = links[self.lk_modes_col].str.contains(
             self.automode_id)
         links = links.loc[auto_filter]
 
-        cp_links = countposts.sjoin_nearest(links, distance_col='distances')
+        # This is the full search list of the links 
+        # (keeping the typehinting happy) by forcing the GeoDataFrame
+        full_list = gpd.GeoDataFrame(links.copy())
+        
+        # Find closest links
+        #   As it is possible for multiple links to have the same distance
+        #   (e.g. reverse links)  but testing has found cases where all links 
+        #   are not picked up sjoin_nearest. Hence I will do this by looping
+        #   through each countpost, and for each countpost iteratively
+        #   removing matched links until distance threshold is exceeded.
+        cp_links_l = []
+        for cp_id, row in countposts.iterrows():
+            # Get a fresh list of the links (keeping the typehinting happy)
+            links = full_list  
+            cp = countposts.loc[[cp_id]]
+            cp_links = cp.sjoin_nearest(links, distance_col='distance')
+            current_dist = cp_links['distance'].min()
+            if current_dist > max_distance:
+                continue
+            cp_links_l.append(cp_links)
+            while True:
+                # Drop the matched links from the links GeoDataFrame
+                linkids_to_drop = list(
+                    cp_links[
+                        [self.lk_fnode_col, self.lk_tnode_col]
+                    ].itertuples(index=False, name=None)
+                )
+                links = links.drop(linkids_to_drop, axis=0)
+                cp_links = cp.sjoin_nearest(links, distance_col='distance')
+                if cp_links['distance'].min() > current_dist + tol:
+                    break
+                cp_links_l.append(cp_links)
+        cp_links = pd.concat(cp_links_l, axis=0)
+
         cp_links.index.name = countposts_col
         cp_links = cp_links.reset_index()
         cp_links = cp_links.set_index([countposts_col, self.link_dir_col])
+        cp_links.to_clipboard()
+        # Check that the same link doesn't show up for multiple countposts
+        chk = cp_links.groupby([
+            self.lk_fnode_col, self.lk_tnode_col])['length'].count()
+        if chk.max() > 1:
+            raise RuntimeError('Links were connected to multiple countposts.')
         cp_links = cp_links[[
-            self.link_auto_volume_col, 
-            self.link_additional_volume_col, 
-            self.link_total_volume_col, 
-            self.link_auto_capacity_col]]
-        cp_links['vcr'] = cp_links[self.link_total_volume_col].divide(
-            cp_links[self.link_auto_capacity_col])
+            self.lk_autovol_col, 
+            self.lk_addvolume_col, 
+            self.lk_totvol_col, 
+            self.lk_autocap_col]]
+        cp_links['vcr'] = cp_links[self.lk_totvol_col].divide(
+            cp_links[self.lk_autocap_col])
         return cp_links
 
 #endregion
 
 
-# #region Auto validation
-#     def prepare_trafficvol_expr(
-#             self, vol_to_compare: str, phf: float | None) -> str:
-#         """ 
-#         Convert vol_to_compare to an expression that can be run in pandas.eval.
-        
-#         Args:
-#             vol_to_compare: one of 'auto', 'total', or an expression
-#                 using link attributes.
-#             phf: peak-hour factor used by model to convert period to
-#                 peak-hour demand. If not specified then a peak-hour
-#                 validation is performed (equivalent to phf = 1.0).
-        
-#         """
-#         if isinstance(phf, float) or isinstance(phf, int):
-#             phf_inv = 1.0 / phf
-#         else:
-#             phf_inv = 1.0
-        
-#         if vol_to_compare == 'total':
-#             compare_expr = self.trafficvol
-#         elif vol_to_compare == 'auto':
-#             compare_expr = self.autovol
-#         else:
-#             compare_expr = vol_to_compare
-#         return f'({compare_expr}) * {phf_inv}'
-
-#     def match_links_to_auto_count_stations(
-#             self, stns: gpd.GeoDataFrame) -> None:
-#         """ Modifies network links table by adding count stations.
-
-#         Args:
-#             stns: GeoPandas.GeoDataFrame
-#                 Count stations
-
-#         """
-#         PT_MAXSPACING = 50
-#         BUFFER = 60   # metres
-#         N_PTS_COL = 'n_pts'
-#         N_INTSC_COL = 'n_intsc_pts'
-#         PR_INTSC_COL = 'prop_intsc'
-#         GEOM_COL = 'geometry'
-#         MAX_ORIENTATION_DELTA = 30
-        
-#         # Add fields to the links table to hold the match station
-#         self.links[en_traffic.SOURCE] = ''
-#         self.links[en_traffic.STN_ID] = ''
-#         self.links[en_traffic.DIR] = ''
-        
-#         # Limit to candidate links by using a sideways-only buffer
-#         # Create a table of links and candidate count stations
-#         fltr_hasautomode = self.links[
-#             self.modes].str.contains(self.auto_mode)
-#         fltr_not_connector = \
-#             (self.links.index.get_level_values(0) >= self.min_regnode_id) & \
-#             (self.links.index.get_level_values(1) >= self.min_regnode_id)
-#         road_links = self.links.loc[fltr_hasautomode & fltr_not_connector]
-#         stns2 = stns.to_crs(self.crs)
-#         stns_buffer_geom = stns2.geometry.buffer(BUFFER, cap_style='flat')
-#         stns_buffer = gpd.GeoDataFrame(stns2, geometry=stns_buffer_geom)
-#         candidate_matches = stns_buffer.sjoin(road_links, how='inner')
-#         candidate_matches = candidate_matches.rename({
-#             'index_right0': 'i', 'index_right1': 'j'}, axis=1)
-#         candidate_matches = candidate_matches[['i', 'j']].merge(
-#             road_links[[GEOM_COL]], left_on=['i', 'j'],right_index=True)
-#         candidate_matches = gpd.GeoDataFrame(
-#             candidate_matches, geometry=candidate_matches[GEOM_COL])
-#         candidate_match_stns = candidate_matches.index.unique()
-#         candidate_matches = candidate_matches.reset_index()
-#         candidate_matches = candidate_matches.set_index(
-#             [en_traffic.SOURCE, en_traffic.STN_ID, en_traffic.DIR, 'i', 'j'])
-#         candidate_matches = candidate_matches.sort_index()
-        
-#         for cmstn in candidate_match_stns:
-#             # Get a buffer around the station
-#             stn_geom = stns2.at[cmstn, GEOM_COL]
-#             stn_buffer = stn_geom.buffer(BUFFER, cap_style='flat')
-
-#             # Search for points along each link that lie within buffer
-#             subset = candidate_matches.loc[idx[cmstn]].copy()
-#             subset[N_PTS_COL] = 0
-#             subset[N_INTSC_COL] = 0
-#             for sbt_i, sbt in subset.iterrows():
-#                 vx, vy = sbt.geometry.segmentize(PT_MAXSPACING).xy
-#                 seg_pts = gpd.points_from_xy(vx, vy)
-#                 subset.at[sbt_i, N_PTS_COL] = len(seg_pts)
-#                 subset.at[sbt_i, N_INTSC_COL] = seg_pts.intersects(
-#                     stn_buffer).sum()
-#             if subset[N_INTSC_COL].max() == 0:
-#                 # No intersections found -- move on
-#                 continue
-#             subset[PR_INTSC_COL] = subset[N_INTSC_COL] / subset[N_PTS_COL]
-#             max_prop_intsc = subset[PR_INTSC_COL].max()
-#             fltr_subset_max = (subset[PR_INTSC_COL] == max_prop_intsc)
-#             # Find the first entry with the same orientation
-#             stn_angle = calc_linestring_orientation(stn_geom, 0, 'angle')
-#             for sbt_i, sbt in subset.loc[fltr_subset_max].iterrows():
-#                 lk_angle = calc_linestring_orientation(sbt.geometry, 0, 'angle')
-#                 if fabs(lk_angle - stn_angle) < MAX_ORIENTATION_DELTA:
-#                     self.links.loc[
-#                         sbt_i, idx[en_traffic.SOURCE, en_traffic.STN_ID, 
-#                                    en_traffic.DIR]
-#                         ] = cmstn
-#                     break
-
-#     def save_link_auto_cntstation_mappings(self, fp: PathLike) -> None:
-#         """ Output link mappings to csv file. 
-        
-#         Args:
-#             fp: File in which to save link mappings
-#         """
-#         fltr = self.links['source'] != ''
-#         self.links.loc[
-#                 fltr, 
-#                 [en_traffic.SOURCE, en_traffic.STN_ID, en_traffic.DIR]
-#             ].to_csv(fp)
-
-#     def read_and_apply_link_auto_cntstation_mappings(
-#             self, fp: PathLike) -> None:
-#         """ 
-#         Read previously calculated link mappings from a file and apply to links.
-
-#         Args:
-#             fp: File from which to read link mappings
-#         """
-#         mappings = pd.read_csv(
-#             fp, index_col=self.links.index.names, dtype=str, na_values='')
-#         stn_mapping_cols = [en_traffic.SOURCE, en_traffic.STN_ID, 
-#                             en_traffic.DIR]
-#         for col in stn_mapping_cols:
-#             if col in self.links.columns:
-#                 raise RuntimeError(
-#                     f'Cannot have {stn_mapping_cols} columns in links table '
-#                     f'before merging in count station mapping.'
-#                 )
-#         self.links = self.links.merge(
-#             mappings, how='left', left_index=True, right_index=True)
-#         self.links[stn_mapping_cols] = self.links[stn_mapping_cols].fillna('')
-
-#     def prepare_link_validation_table(
-#             self, 
-#             counts: pd.Series, 
-#             vol_to_compare: str,
-#             phf: float | None = None, 
-#         ) -> pd.DataFrame:
-#         """ Prepare a table comparing link volumes vs period traffic counts.
-
-#         Links must be matched to count stations before running this method.
-
-#         Args:
-#             counts: pd.Series containing traffic counts against which,
-#                 the modelled volumes are to be compared. 
-#             vol_to_compare: one of 'auto', 'total', or an expression
-#                 using link attributes.
-#             phf: peak-hour factor used by model to convert period to
-#                 peak-hour demand. If not specified then a peak-hour
-#                 validation is performed (equivalent to phf = 1.0).
-                
-#         Returns:
-#             links pandas DataFrame with the following columns:
-#                 - link class
-#                 - traffic count source
-#                 - traffic count direction
-#                 - count volume in column 'count_vol'
-#                 - model volume in column 'model_vol'
-
-#         """
-#         modelvol_attr = 'model_vol'
-#         vdtnvol_attr = 'count_vol'
-#         compare_expr = self.prepare_trafficvol_expr(vol_to_compare, phf)
-            
-#         links = self.links.copy()
-#         # Calculate modelled volume
-#         links[modelvol_attr] = links.eval(compare_expr)  
-#         # Merge in count volume
-#         counts = counts.copy()
-#         counts.name = vdtnvol_attr
-#         links = links.merge(
-#             counts,
-#             left_on=[en_traffic.SOURCE, en_traffic.STN_ID, en_traffic.DIR],
-#             right_index=True
-#         )
-#         return links[[self.linkclass, en_traffic.SOURCE, en_traffic.DIR, 
-#                     modelvol_attr, vdtnvol_attr]]
-
-#     def validate_traffic_across_screenlines(
-#             self,
-#             screenlines: gpd.GeoSeries,
-#             comparisons: Dict,
-#         ) -> pd.DataFrame:
-#         """ Summarize traffic volumes and capacity across screenlines:
-    
-#         Args:
-#             screenlines: gpd.GeoSeries with one row per screenline.
-#                 Index is considered as the screenline name while
-#                 the geometry defines the screenline.
-#             comparisons: Dict
-#                 - key is the comparison name
-#                 - the value is another dictionary defined as follows:
-#                     model_volumes: str 
-#                         Can be one of:
-#                         - 'auto': auto volumes only
-#                         - 'total': total volumnes, or 
-#                         - an expression using link attributes.
-#                     counts: pd.Series
-#                         Traffic counts against which, the modelled volumes 
-#                         are to be compared.
-#                     phf: float | None
-#                         peak-hour factor used by model to convert period to
-#                         peak-hour demand. If not specified then a peak-hour
-#                         validation is performed (equivalent to phf = 1.0).
-#         Returns:
-#             pd.DataFrame
-#                 Outputs one row per combination of screenline and direction
-#                 that contains the following:
-#                 - n_links: number of links in direction
-#                 - n_lanes: total number of lanes crossing screenline
-#                 - capacity: total link capacity crossing screenline
-#                 - modelled_vol: modelled volume on all links
-#                 - n_obsv_links: number of links with counts
-#                 - n_obsv_lanes: number of lanes on links with counts
-#                 - link_porosity: proportion of observed links
-#                 - lane_porosity: proportion of observed lanes
-#                 - capacity_porosity: proportion of observed link capacity
-#                 - count: traffic counts on observed links
-#                 - obsv_modelled_vol: modelled volume on observed links
-
-    
-#         """
-#         linkcap_col = 'link_cap'
-#         is_cntstn_col = 'is_cnt_stn'
-#         model_vol_col = 'model_vol'
-#         screenlines = screenlines.to_crs(self.links.crs)
-#         for k_cmp, v_cmp in comparisons.items():
-#             if 'phf' not in v_cmp.keys():
-#                 comparisons[k_cmp]['phf'] = None
-
-#         # Prepare links table
-#         links = self.links
-#         links[linkcap_col] = links.eval(f'{self.lanes} * {self.lanecap}')
-#         links[is_cntstn_col] = 0
-#         links.loc[links[en_traffic.SOURCE] != '', is_cntstn_col] = 1
-#         fltr_inode_is_cntrd = \
-#             links.index.get_level_values('inode') < self.min_regnode_id
-#         fltr_jnode_is_cntrd = \
-#             links.index.get_level_values('jnode') < self.min_regnode_id
-#         links = links.loc[(~fltr_inode_is_cntrd) & (~fltr_jnode_is_cntrd)]
-#         results_list = []
-#         for scrn_idx, scrn_row in screenlines.iterrows():
-#             if 'index_right' in links.columns:
-#                 links = links.drop('index_right', axis=1)
-#             screenline_gdf = gpd.GeoDataFrame(
-#                 geometry=[scrn_row.geometry],
-#                 index=[scrn_idx],
-#                 crs=screenlines.crs
-#             )
-#             links2 = links.sjoin(screenline_gdf)
-
-#             for k_cmp, v_cmp in comparisons.items():
-#                 counts_col = f'{k_cmp}_counts'
-#                 modelvol_eval_str = self.prepare_trafficvol_expr(
-#                     v_cmp['model_volumes'], v_cmp['phf'])
-#                 links2[model_vol_col] = links2.eval(modelvol_eval_str)
-#                 # Merge in the counts
-#                 counts = v_cmp['counts']
-                
-#                 counts.name = counts_col
-#                 links2 = links2.merge(
-#                     v_cmp['counts'], how='left', 
-#                     left_on=en_traffic.STN_INDEX_COLS, right_index=True,
-#                 )
-#                 all = links2.groupby(self.link_dir_col).agg({
-#                     self.lanes: ['count', 'sum'], 
-#                     linkcap_col: 'sum',
-#                     model_vol_col: 'sum'
-#                 })
-#                 all.columns = ['n_links', 'n_lanes', 'capacity', 'modelled_vol']
-                
-#                 obsv_fltr = links2[en_traffic.SOURCE] != ''
-#                 links_obsv = links2.loc[obsv_fltr]
-#                 obsvd = links_obsv.groupby(self.link_dir_col).agg({
-#                     self.lanes: ['count', 'sum'], 
-#                     linkcap_col: 'sum',
-#                     counts_col: 'sum', 
-#                     model_vol_col: 'sum'
-#                 })
-#                 obsvd.columns = ['n_obsv_links', 'n_obsv_lanes', 'obsv_linkcap', 
-#                                  'count', 'obsv_modelled_vol']
-#                 combined = pd.concat([all, obsvd], axis=1)
-#                 combined['link_porosity'] = \
-#                     combined['n_obsv_links'] / combined['n_links']
-#                 combined['lane_porosity'] = \
-#                     combined['n_obsv_lanes'] / combined['n_lanes']
-#                 combined['capacity_porosity'] = \
-#                     combined['obsv_linkcap'] / combined['capacity']
-#                 combined = combined.reset_index()
-#                 combined['screenline'] = scrn_idx
-#                 combined['comparison'] = k_cmp
-#                 combined = combined.set_index(
-#                     ['screenline', 'link_dir', 'comparison']).fillna(0)
-#                 results_list.append(combined)
-                
-#         return pd.concat(results_list, axis=0)
-
-
-# #endregion
-
-
 #region Transit
 
-    def output_transit_results_at_countposts(self) -> pd.DataFrame:
+    def summarize_transit_across_screenlines(
+            self, screenlines_fp: PathLike, index_col: str
+        ) -> pd.DataFrame:
+        """ Summarize transit volumes and capacity across screenlines:
+    
+        Args:
+            screenlines_fp: Path to shapefile, or equivalent
+            index_col: column in geospatial data containing the 
+                screenlines names.
+
+        Returns:
+            pd.DataFrame
+                Outputs one row per combination of screenline and direction
+                that contains the following:
+                - n_links: number of links in direction
+                - n_lanes: total number of lanes crossing screenline
+                - capacity: total link capacity crossing screenline
+                - if the network has traffic results, also outputs
+                    - 'auto_vol': assigned auto volumes
+                    - 'additional_vol': additional (background) volumes
+                    - 'traffic_vol': auto + additional volumes
+    
+        """
+        screenlines = read_screenlines(screenlines_fp, index_col)
+        screenlines = screenlines.to_crs(self.network_crs)
+
+        # Merge in mode, headway and vehicle capacities
+        tsegs = self.tsegments.reset_index()
+        tsegs = tsegs.merge(
+            self.tlines[[self.tl_mode_col, self.tv_veh_col, self.tl_hdw_col]], 
+            left_on=self.tl_line_col, 
+            right_index=True
+        )
+        tsegs = tsegs.merge(
+            self.tvehicles[[self.tv_vcap_col]], 
+            left_on=self.tv_veh_col, 
+            right_index=True
+        )
+        # Merge in the link geometries cartesian direction columns
+        tsegs = tsegs.merge(
+            self.links[[GPD_GEOM_COL, self.link_dir_col]], 
+            left_on=[self.lk_fnode_col, self.lk_tnode_col], 
+            right_index=True
+        )
+        tsegs = gpd.GeoDataFrame(
+            index=tsegs.index,
+            geometry=tsegs[GPD_GEOM_COL],
+            data=tsegs,
+            crs=self.network_crs
+        )
+        tsegs['n_routes'] = 1
+        summary_columns = ['n_routes']
+        if self.start_time is not None and self.end_time is not None:
+            tsegs['capacity'] = tsegs[self.tv_vcap_col] * \
+                (self.end_time - self.start_time) / tsegs[self.tl_hdw_col]
+            summary_columns.append('capacity')
+        else:
+            print('    Not computing countpost capacity as network period '
+            'start and end times are not defined.')
+        if self.has_transit_results:
+            summary_columns.append('volume')
+
+        # Because links can be defined in multiple screenlines, links are
+        # matched one-by-one to each screenline. The final step is to concat
+        # all the individual screenlines together.
+        screenlines_list = []
+        for scrnln_name, scrnln_def in screenlines.iterrows():
+            scrnln_gdf = gpd.GeoDataFrame(
+                index=[scrnln_name],
+                geometry=[scrnln_def.geometry],
+                crs=self.network_crs
+            )
+            tsegs2 = tsegs.sjoin(scrnln_gdf)
+            equiv_dir = {
+                'NB': scrnln_def['EquivNB'], 
+                'EB': scrnln_def['EquivEB'],
+                'SB': scrnln_def['EquivSB'],
+                'WB': scrnln_def['EquivWB']
+            }
+            tsegs2['equiv_linkdir'] = tsegs2[self.link_dir_col].map(equiv_dir)
+
+            scrnln_summary = tsegs2.groupby(
+                ['index_right', 'equiv_linkdir', self.tl_mode_col]
+            )[summary_columns].sum()
+            scrnln_summary.index.names = ['screenline', 'dir', 'mode']
+            scrnln_summary.columns.name = 'measure'
+            screenlines_list.append(scrnln_summary)
+        final = pd.concat(screenlines_list, axis=0)
+        if 'capacity' in final.columns:
+            final['vcr'] = final['volume'] / final['capacity']
+        return final.sort_index()
+
+
+    def output_transit_results_at_countposts(
+            self, max_distance: float=100.0, tol: float=0.1) -> pd.DataFrame:
         """ 
         Outputs transit volumes and capacities at countposts,
-        which are defined in the configuration file.
+        which are defined in the configuration file. Summaries
+        are always output for the transit period.
+
+        Args:
+            max_distance: maximum search distance in metres
+                Default is 100 metres.
+            tol: threshold at which to match additional links to a countpost
+                in metres. Default is 0.1 metres.
 
         Returns:
             pandas DataFrame:
                 - MultiIndex is the countpost description and direction
                 - Values are:
-                    'volume': transit volume on all routes using the link
-                    'capacity': total capacity of all routes using the link
-                    'vcr': V/C ratio.
-            """
-        COUNTPOSTS_BUFFER = 100.0
-        volume_col = self.tsegments_volume_col
+                    - 'volume': transit volume on all routes using the link
+                    if the network start_time and end_time are set, will also
+                    compute:
+                    - 'capacity': total capacity of all routes using the link
+                    - 'vcr': V/C ratio.
+
+        """    
+        volume_col = self.ts_vol_col
         capacity_col = 'capacity'
         countposts_col = 'countpost'
         vcr_col = 'vcr'
@@ -896,69 +764,89 @@ class Network(object):
         countposts = self.transit_countposts
         if countposts is None:
             raise RuntimeError(
-                "No traffic countposts defined in the configuration file.")
-        countposts = countposts.to_crs(self.links.crs)  
+                "No transit countposts defined in the configuration file.")
+        countposts = countposts.to_crs(self.network_crs)  
 
-        # Merge in vehicle capacities
+        # Merge in mode, headway and vehicle capacities
         tsegs = self.tsegments.reset_index()
         tsegs = tsegs.merge(
-            self.tlines[[self.tline_mode_col, self.tvehs_veh_col, self.tline_headway_col]], 
-            left_on=self.tline_line_col, 
+            self.tlines[[self.tl_mode_col, self.tv_veh_col, self.tl_hdw_col]], 
+            left_on=self.tl_line_col, 
             right_index=True
         )
         tsegs = tsegs.merge(
-            self.tvehicles[[self.tveh_totalcapacity_col]], 
-            left_on=self.tvehs_veh_col, 
+            self.tvehicles[[self.tv_vcap_col]], 
+            left_on=self.tv_veh_col, 
             right_index=True
         )
-        if self.transit_phf is None:
-            raise RuntimeError(
-                "Transit peak-hour factor (transit_phf) must be defined "
-                "for an assigned network.")
-        tsegs[capacity_col] = tsegs[self.tveh_totalcapacity_col] * \
-            self.transit_phf * 60.0 / tsegs[self.tline_headway_col]
 
-        countposts_buffer = gpd.GeoDataFrame(
-            index=countposts.index,
-            geometry=countposts.buffer(COUNTPOSTS_BUFFER),
-            data=countposts['modes'],
-            crs = countposts.crs
-        )
+        output_cols = ['volume']
+        if self.start_time is not None and self.end_time is not None:
+            tsegs[capacity_col] = tsegs[self.tv_vcap_col] * \
+                (self.end_time - self.start_time) / tsegs[self.tl_hdw_col]
+            output_cols.append(capacity_col)
+        else:
+            print('    Not computing countpost capacity as network period '
+            'start and end times are not defined.')
 
-        f_list = []
-        # Go through the countposts one-by-one as we are allowing a mode filter
-        # for each countpost.
-        for cpb in countposts_buffer.iterfeatures():
-            cpb_id = cpb['id']
-            cpb_modes = cpb['properties']['modes']
-            cpb_geom = cpb['geometry']['coordinates'][0]
-            tsegs_tmp = tsegs.loc[tsegs[self.tline_mode_col].isin(cpb_modes)]
-            ptsegs = tsegs_tmp.groupby(
-                [self.link_fromnode_col, self.link_tonode_col])[[
-                    volume_col, capacity_col]].sum()
-            # merge in the volumes and capacities to the link geometries
-            links = self.links.merge(ptsegs, left_index=True, right_index=True)
-            links = links[[self.link_dir_col, volume_col, 
-                          capacity_col, self.geometry_col]]
-            # once again, convert to GeoDataFrame
-            cpb = gpd.GeoDataFrame(
-                index=[cpb_id],
-                geometry=[Polygon(cpb_geom)],
-                data=[cpb_modes],
-                crs = countposts.crs
+        # Find closest links
+        #   As it is possible for multiple links to have the same distance
+        #   (e.g. reverse links)  but testing has found cases where all links 
+        #   are not picked up sjoin_nearest. Hence I will do this by looping
+        #   through each countpost, and for each countpost iteratively
+        #   removing matched links until distance threshold is exceeded.
+        cp_links_l = []
+        for cp_id, row in countposts.iterrows():
+            # Get a fresh list of the links with modes used in countpost
+            ts_tmp = tsegs.loc[tsegs[self.tl_mode_col].isin(row['modes'])]
+
+            # Aggregate transit segments up to links, then we can use the
+            # same approach as output_traffic_results_at_countposts
+            a2links = ts_tmp.groupby(
+                [self.lk_fnode_col, self.lk_tnode_col])[output_cols].sum()
+            # Merge in the link geometry
+            a2links = a2links.merge(
+                self.links[[self.link_dir_col, GPD_GEOM_COL]], 
+                left_index=True, 
+                right_index=True
             )
-            cp_links = links.sjoin(cpb)
-            idxmax = cp_links.groupby('link_dir')[volume_col].idxmax()
-            for l in idxmax:
-                # two square brackets to make a DataFrame
-                f_list.append(cp_links.loc[[l]])   
+            a2links = gpd.GeoDataFrame(
+                index=a2links.index,
+                data=a2links[[self.link_dir_col] + output_cols],
+                geometry=a2links[GPD_GEOM_COL],
+                crs=self.network_crs
+            )
+            
+            # Find the closest links (that are in the previously defined
+            # links list) to the countpost
+            cp = countposts.loc[[cp_id]]
+            cp_links = cp.sjoin_nearest(a2links, distance_col='distance')
+            current_dist = cp_links['distance'].min()
+            if current_dist > max_distance:
+                continue
+            cp_links_l.append(cp_links)
+            while True:
+                # Drop the matched links from the links GeoDataFrame
+                linkids_to_drop = pd.MultiIndex.from_arrays([
+                    cp_links[self.lk_fnode_col], 
+                    cp_links[self.lk_tnode_col]
+                ])
+                a2links = a2links.drop(linkids_to_drop, axis=0)
+                if len(a2links) == 0:
+                    break
+                cp_links = cp.sjoin_nearest(a2links, distance_col='distance')
+                if cp_links['distance'].min() > current_dist + tol:
+                    break
+                cp_links_l.append(cp_links)
+        final = pd.concat(cp_links_l, axis=0)
+        final.index.name = countposts_col
+        final = final.reset_index()
+        final = final.set_index([countposts_col, self.link_dir_col])
+        if capacity_col in output_cols:
+            final[vcr_col] = final[volume_col] / final[capacity_col]
+            output_cols.append(vcr_col)
+        return final[output_cols]
 
-
-        final = pd.concat(f_list, axis=0)
-        final[vcr_col] = final[volume_col] / final[capacity_col]
-        final = final.set_index(['index_right', self.link_dir_col])  
-        final.index.names = [countposts_col, self.link_dir_col]
-        return final[[volume_col, capacity_col, vcr_col]]
 
     def calculate_line_profiles(
             self) -> pd.DataFrame:
@@ -996,9 +884,10 @@ class Network(object):
         final = final.set_index(['Line', 'Direction'] + final_index_names)
         return final
 
+
     def calc_line_profile(
-            self, tline_ids: str|List[str], 
-            stn_labels: pd.Series | Dict | None=None
+            self, tline_ids: str | list[str], 
+            stn_labels: pd.Series | dict | None=None
         ) -> pd.DataFrame | None:
         """ 
         Calculate boardings, alightings and on-board riders along transit lines. 
@@ -1006,9 +895,9 @@ class Network(object):
         other line (This function cannot currently handle branching).
         
         Args:
-            tline_id: str or List[str]
+            tline_id: 
                 Transit line id(s)
-            stn_labels: pd.Series | Dict | None
+            stn_labels:
                 Optional mapping between node ID and station label.
                 Default is None.
 
@@ -1076,7 +965,8 @@ class Network(object):
         line_profile = self.apply_stnname_mapping(line_profile, stn_labels)
         return line_profile
 
-    def calc_line_profile_1line(self, tline_id) -> pd.DataFrame:
+
+    def calc_line_profile_1line(self, tline_id) -> pd.DataFrame | None:
         """ 
         Helper function to get the boardings, alightings and volume along 
         the line. 
@@ -1101,39 +991,43 @@ class Network(object):
         
         # add the hidden segment
         last_tseg = tsegs.iloc[-1]
-        fromnode = last_tseg.name[2]  # j-node of last node
+        # tsegs.name ['line', 'inode', 'jnode', 'loop']
+        fromnode = last_tseg.name[2]  # jnode
         tonode = 0                    # hidden node is always 0
-        loop = last_tseg.name[3]      
-        alightings = last_tseg[self.tsegments_volume_col]  # everyone gets off
+        loop = last_tseg.name[3]      # loop   
+        alightings = last_tseg[self.ts_vol_col]  # everyone gets off
         # Add a row to the end, pandas will do this through a loc 
         # if the row does not exist in the index
+
         tsegs.loc[tline_id, fromnode, tonode, loop] = [0, 0, 0]
         tsegs.at[(tline_id, fromnode, tonode, loop), 
-                 self.tsegment_alightings_col] = alightings
+                 self.ts_alight_col] = alightings
 
         # Drop the line and to_node columns out of the index
         tsegs = tsegs.reset_index(
-            [self.tline_line_col, self.link_tonode_col], drop=True)
+            [self.tl_line_col, self.lk_tnode_col], drop=True)
         return tsegs
+
 
     def remove_unused_loops(self, line_profile: pd.DataFrame) -> pd.DataFrame:
         """ Remove the loop column if the line is not looped. """
-        tseg_loop = line_profile.index.get_level_values(self.tseg_loop_col)
+        tseg_loop = line_profile.index.get_level_values(self.ts_loop_col)
         if tseg_loop.nunique() == 1:
-            return line_profile.droplevel(self.tseg_loop_col, axis=0)
+            return line_profile.droplevel(self.ts_loop_col, axis=0)
         else:
             return line_profile
+
 
     def apply_stnname_mapping(
             self, 
             line_profile: pd.DataFrame, 
-            stn_labels: Dict | pd.Series | None
+            stn_labels: dict | pd.Series | None
         ) -> pd.DataFrame:
         if stn_labels is None:
             return line_profile
         line_profile = line_profile.copy()
         node_ids = pd.Series(
-            line_profile.index.get_level_values(self.link_fromnode_col))
+            line_profile.index.get_level_values(self.lk_fnode_col))
         stns = node_ids.map(stn_labels)
         isna = pd.isna(stns)
         stns.loc[isna] = node_ids.loc[isna]    
@@ -1142,24 +1036,27 @@ class Network(object):
             line_profile.index.name = self.station_name_col
         else:
             index_cols = line_profile.index.names.copy()
-            index_cols.remove(self.link_fromnode_col)
+            index_cols.remove(self.lk_fnode_col)
             index_cols = [self.station_name_col] + index_cols
             line_profile = line_profile.reset_index()
             line_profile[self.station_name_col] = stns
             line_profile = line_profile.set_index(index_cols)
             line_profile.index.names = index_cols
-            line_profile = line_profile.drop(self.link_fromnode_col, axis=1)
+            line_profile = line_profile.drop(self.lk_fnode_col, axis=1)
         return line_profile 
+
 
     def summarize_transit_segments(
             self, 
-            expression: str,
+            summary: str,
+            *,
             filter_expression: str | None = None,
-            node_aggregation: Type[sa.SpatialAggregator] | None = None,
-            crosstab_columns: str | List[str] | None = None
+            node_aggregation: Type[SpatialAggregator] | None = None,
+            crosstab_columns: str | list[str] | None = None
         ) -> float | pd.DataFrame:
         """ 
-        Summarizes an expression over a transit segment table.
+        Summarizes an expression over a transit segment table. Summaries
+        are always output for the transit period.
 
         Can optionally choose to:
         - apply arbitrary filters.
@@ -1168,19 +1065,20 @@ class Network(object):
           for each segment. 
 
         Arguments:
-            expression: str
-                Value to be aggregated. This is an expression that 
-                will be evaluatated using pandas.eval.
-            filter_expression: str | None
+            expression: 
+            summary: str:
+                summary: One of 'vkt', 'vht', 'pkt', 'pht', or a custom 
+                expression
+            filter_expression: 
                 Defines transit segment filter using expression that will be  
                 evaluatated using pandas.eval. If None then no filter is 
                 applied. Link, transit line and transit segment and transit 
                 vehicle attributes can be specified. Default is None.
-            node_aggregation: sa.SpatialAggregator or None
+            node_aggregation: 
                 Spatial aggregation applied to nodes. All segment attributes
                 are aggregated at the I-node. If None, then values from all 
                 segments are summarized together. Default is None.
-            crosstab_columns: str | List[str] | None = None
+            crosstab_columns: 
                 If None, will compute a single value per spatial aggregation
                 area. Otherwise will segment calculations by defined columns.
                 Default is None.
@@ -1189,6 +1087,18 @@ class Network(object):
         def test_attrs_in_expr_or_filter(expression, filter_expression, cols):
             return (self._test_attrs_in_expression(expression, cols) or 
                 self._test_attrs_in_expression(filter_expression, cols))
+
+        # Lookup the expression
+        if summary == 'vkt':
+            expression = self.transit_vkt_expr
+        elif summary == 'vht':
+            expression = self.transit_vht_expr
+        elif summary == 'pkt':
+            expression = self.transit_pkt_expr
+        elif summary == 'pht':
+            expression = self.transit_pht_expr
+        else:
+            expression = summary
 
         # Test if transit line, transit vehicle or link attributes are 
         # defined in either the expression or the filter
@@ -1209,7 +1119,7 @@ class Network(object):
             raise RuntimeError(self.err_msg_no_transit_results)
 
         # Test if trying to perform node aggregation on a hypernetwork
-        if isinstance(node_aggregation, sa.SpatialAggregator) \
+        if isinstance(node_aggregation, SpatialAggregator) \
                 and self.is_hypernetwork:
             raise RuntimeError(
                 'Cannot perform transit summaries with node aggregations on a '
@@ -1220,16 +1130,16 @@ class Network(object):
         if reqs_links_columns:
             tsegs = tsegs.merge(
                 self.links, 
-                left_on=[self.link_fromnode_col, self.link_tonode_col], 
+                left_on=[self.lk_fnode_col, self.lk_tnode_col], 
                 right_index=True
             )
         if reqs_tlines_columns or reqs_tvehs_columns:
             tsegs = tsegs.merge(
-                self.tlines, left_on=[self.tline_line_col], 
+                self.tlines, left_on=[self.tl_line_col], 
                 right_index=True, suffixes=['', '_l'])
             if reqs_tvehs_columns:
                 tsegs = tsegs.merge(
-                    self.tvehicles, left_on=[self.tvehs_veh_col], 
+                    self.tvehicles, left_on=[self.tv_veh_col], 
                     right_index=True, suffixes=['', '_v'])
                 
         # Apply filter if defined
@@ -1238,11 +1148,10 @@ class Network(object):
             tsegs[self.fltr_colname] = \
                 tsegs.eval(filter_expression).astype(bool)
         tsegs = tsegs.loc[tsegs[self.fltr_colname]]
-
         #Evalulate expression
         tsegs[self.expr_colname] = tsegs.eval(expression)   
 
-        if not isinstance(node_aggregation, sa.SpatialAggregator):
+        if not isinstance(node_aggregation, SpatialAggregator):
             if crosstab_columns is None:
                 # This is the simple case, no spatial aggregation   
                 return tsegs[self.expr_colname].sum()
@@ -1256,7 +1165,10 @@ class Network(object):
                 node_aggregation.mapping, how="inner", 
                 left_index=True, right_index=True)
             tsegs = tsegs.merge(
-                nodes[[aggr_colname]], left_on='inode', right_index=True)
+                nodes[[aggr_colname]], 
+                left_on=self.lk_fnode_col, 
+                right_index=True
+            )
             if crosstab_columns is None:
                 aggregation_columns = [aggr_colname]
             elif isinstance(crosstab_columns, str):
@@ -1266,29 +1178,31 @@ class Network(object):
         return tsegs.groupby(
             aggregation_columns)[self.expr_colname].sum()      
 
+
     def _test_if_hypernetwork(self) -> bool:
         """ Look for overlapping links, indicating this is a hypernetwork. """
         links = self.links.reset_index()   
         links = links.merge(
             self.nodes[['x', 'y']], 
             how='left', 
-            left_on='inode', 
+            left_on=self.lk_fnode_col, 
             right_index=True)
         links = links.merge(
             self.nodes[['x', 'y']], 
             how='left', 
-            left_on='jnode', 
+            left_on=self.lk_tnode_col, 
             right_index=True, 
             suffixes=['_i', '_j']
         )
-        n_links = links.groupby(['x_i', 'y_i', 'x_j', 'y_j'])['inode'].count()
+        n_links = links.groupby(['x_i', 'y_i', 'x_j', 'y_j'])[
+            self.lk_fnode_col].count()
         n_links.name = 'n_links'
         if n_links.max() > 1:
             return True
         else:
             return False
 
-    def _read_station_names_file(self) -> pd.Series:
+    def _read_station_names_file(self) -> pd.Series | None:
         """ 
         Reads station names from the station name file, if it exists.
         
@@ -1332,7 +1246,7 @@ class Network(object):
         """ Returns a new EmmeNetwork with equivalent single-layer network. 
         
         Arguments:
-            aggregation_rules: optional Dict
+            aggregation_rules:
                 Optional dictionary containing aggregration rules to apply when 
                 collapsing network. If specified, expected keys are 'nodes'
                 and 'links'. Under each key is another dictionary containing 
@@ -1351,11 +1265,11 @@ class Network(object):
             we can leave unchanged.
         
         """
-        fromnode_col = self.link_fromnode_col
-        tonode_col = self.link_tonode_col
-        base_fromnode_col = self.base_fromnode_col
-        base_tonode_col = self.base_tonode_col
-        nodeid_col = self.nodeid_col
+        fromnode_col = self.lk_fnode_col
+        tonode_col = self.lk_tnode_col
+        base_fromnode_col = self.base_fnode_col
+        base_tonode_col = self.base_tnode_col
+        nodeid_col = self.ndid_col
         base_node_col = self.base_node_col
 
 
@@ -1385,8 +1299,8 @@ class Network(object):
 
     @staticmethod
     def _add_default_aggr_dict_cols(
-            aggr_rules: dict, df_cols: pd.Index, results_cols: List | None,
-        ) -> Dict:
+            aggr_rules: dict, df_cols: pd.Index, results_cols: list | None,
+        ) -> dict:
         user_setcols = list(aggr_rules.keys())
         aggr_rules2 = {}
         for c in df_cols:
@@ -1398,7 +1312,7 @@ class Network(object):
                 aggr_rules2[c] = 'first'
         return aggr_rules2
 
-    def _create_aggregation_dictionary(self, agg_rules: dict | None) -> Dict:
+    def _create_aggregation_dictionary(self, agg_rules: dict | None) -> dict:
         if agg_rules is None:
             agg_rules = {}
         if 'nodes' not in agg_rules.keys():
@@ -1410,24 +1324,24 @@ class Network(object):
             agg_rules['nodes'], self.nodes.columns, [])
         agg_rules['links'] = self._add_default_aggr_dict_cols(
             agg_rules['links'], self.links.columns, [
-                self.link_auto_volume_col, self.link_additional_volume_col])
+                self.lk_autovol_col, self.lk_addvolume_col])
         return agg_rules
 
     def _collapse_links(
-            self, links: pd.DataFrame, agrls: Dict) -> pd.DataFrame:
+            self, links: pd.DataFrame, agrls: dict) -> pd.DataFrame:
         """ Produces collapsed link table.  """
-        fltr = links[self.base_fromnode_col] != links[self.base_tonode_col]
+        fltr = links[self.base_fnode_col] != links[self.base_tnode_col]
         links2 = links.loc[fltr].groupby(
-            [self.base_fromnode_col, self.base_tonode_col]).aggregate(agrls)
+            [self.base_fnode_col, self.base_tnode_col]).aggregate(agrls)
         links2.index.names = self.links.index.names
         return gpd.GeoDataFrame(
             links2, geometry=self.geometry_col, crs=self.network_crs)
     
     def _collapse_nodes(
-            self, node_mappings: pd.Series, agrls: Dict) -> pd.DataFrame:
+            self, node_mappings: pd.Series, agrls: dict) -> pd.DataFrame:
         """ Produces collapsed node table. """
         nodes = self.nodes.reset_index()
-        nodes['new_node'] = nodes[self.nodeid_col].map(node_mappings)
+        nodes['new_node'] = nodes[self.ndid_col].map(node_mappings)
         nodes2 = nodes.groupby('new_node').aggregate(agrls)
         nodes2.index.name = self.nodes.index.name
         return gpd.GeoDataFrame(
@@ -1441,10 +1355,10 @@ class Network(object):
         
         """
         tsegments = self.tsegments.reset_index()
-        tsegments[self.link_fromnode_col] = \
-            tsegments[self.link_fromnode_col].map(node_mappings)
-        tsegments[self.link_tonode_col] = \
-            tsegments[self.link_tonode_col].map(node_mappings)
+        tsegments[self.lk_fnode_col] = \
+            tsegments[self.lk_fnode_col].map(node_mappings)
+        tsegments[self.lk_tnode_col] = \
+            tsegments[self.lk_tnode_col].map(node_mappings)
         tsegments = tsegments.set_index(self.tsegments.index.names)
         return tsegments
 
@@ -1462,11 +1376,11 @@ class Network(object):
         # for all non-hyper-network links.
 
         # Merge x and y coordinates to all links in the network
-        fromnode_col = self.link_fromnode_col
-        tonode_col = self.link_tonode_col
-        base_fromnode_col = self.base_fromnode_col
-        base_tonode_col = self.base_tonode_col
-        nodeid_col = self.nodeid_col
+        fromnode_col = self.lk_fnode_col
+        tonode_col = self.lk_tnode_col
+        base_fromnode_col = self.base_fnode_col
+        base_tonode_col = self.base_tnode_col
+        nodeid_col = self.ndid_col
 
         links = self.links.reset_index()   
         n_links_before_merge = len(links)
@@ -1554,7 +1468,7 @@ class Network(object):
 #endregion
 
     @staticmethod
-    def _test_attrs_in_expression(expr: str | None, attributes: List):
+    def _test_attrs_in_expression(expr: str | None, attributes: list):
         """ Check if attributes are in an expression. """
         if expr is None:
             return False
@@ -1567,26 +1481,54 @@ class Network(object):
 #region properties
 
     @property
+    def lane_length_expr(self) -> str:
+        return f'{self.lk_len_col} * {self.lk_nlanes_col}'
+
+    @property
     def traffic_vkt_expr(self) -> str:
-        return f'{self.link_length_col} * {self.link_total_volume_col}'
+        return f'{self.lk_len_col} * {self.lk_totvol_col}'
 
     @property
     def traffic_vht_expr(self) -> str:
-        return f'{self.link_auto_travel_time_col} * {self.link_total_volume_col} / 60.0'
+        return f'{self.lk_autottime_col} * {self.lk_totvol_col} / 60.0'
 
     @property
     def vcr_extr(self) -> str:
-        return f'{self.link_total_volume_col} / {self.link_auto_capacity_col}'
+        return f'{self.lk_totvol_col} / {self.lk_autocap_col}'
+
+    @property
+    def transit_vkt_expr(self) -> str:
+        if self.start_time is None or self.end_time is None:
+            raise ValueError(
+                'Network period start and end times must be defined to '
+                'calculated transit VKT.'
+                )
+        return f'{self.lk_len_col} * ' \
+               f'({self.end_time} - {self.start_time}) / ' \
+               f'{self.tl_hdw_col}'
+
+    @property
+    def transit_vht_expr(self) -> str:
+        raise NotImplementedError(
+            'Cannot calculate transit VHT as transit travel time not ' \
+            'currently exported by TMG export_network_package tool.'
+        )
 
     @property
     def transit_pkt_expr(self) -> str:
-        return f'{self.link_length_col} * {self.tsegments_volume_col}'
+        # Volumes are already peak-period
+        return f'{self.lk_len_col} * {self.ts_vol_col}'
+
+    @property
+    def transit_pht_expr(self) -> str:
+        raise NotImplementedError(
+            'Cannot calculate transit PHT as transit travel time not ' \
+            'currently exported by TMG export_network_package tool.'
+        )
 
     @property
     def is_hypernetwork(self) -> bool:
         return self._test_if_hypernetwork()
-
-
 
 #endregion
 

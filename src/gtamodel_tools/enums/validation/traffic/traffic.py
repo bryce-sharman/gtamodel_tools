@@ -1,67 +1,52 @@
-import numpy as np
+""" 
+Enumerations describing file structure of preprocessed traffic count data.
 
-SOURCE = 'source'
-STN_ID = 'station_id'
-DIR = 'direction'
-DESC = 'description'
-LAT = 'latitude'
-LON = 'longitude'
-GEOM = 'geometry'
+"""
+from copy import deepcopy
+from numpy import dtype as npdtype
+from numpy import datetime64 as npdatetime64
+from shapely.geometry import LineString
 
-DATE = 'date'
-TIME_START = 'time_start'
-TIME_END = 'time_end'
-COUNT_ID = 'count_id'
-CNT_CAR = 'vol_passenger'
-CNT_BUS = 'vol_buses'
-CNT_STRAIGHTTRK = 'vol_straighttruck'
-CNT_1TRAILERTRK = 'vol_singletrailer'
-CNT_MULTITRAILERTRK = 'vol_multitrailer'
-CNT_TRUCK = 'vol_truck'
-CNT_HEAVY = 'vol_heavy'
-CNT_TOTAL = 'vol_total'
+from gtamodel_tools.enums.common import TIME_PERIODS as TPS
 
-STN_FIELDS = [SOURCE, STN_ID, DIR, DESC, LAT, LON, GEOM]
-STN_INDEX_COLS = [SOURCE, STN_ID, DIR]
 
-CNT_FIELDS_BASE = [SOURCE, STN_ID, DIR, DATE, TIME_START, TIME_END]
-CNT_FIELDS_VOLONLY = CNT_FIELDS_BASE + [CNT_TOTAL]
-CNT_FIELDS_CLASSIFIED = CNT_FIELDS_BASE + [
-    CNT_CAR, CNT_BUS, CNT_STRAIGHTTRK, CNT_1TRAILERTRK, CNT_MULTITRAILERTRK,
-    CNT_TRUCK, CNT_HEAVY, CNT_TOTAL
+SOURCE_CN = 'source'
+STNID_CN = 'station_id'
+DIR_CN = 'direction'
+STN_INDEX_COLS = [SOURCE_CN, STNID_CN, DIR_CN]
+
+COMMON_DTYPES = {
+    SOURCE_CN: npdtype('S4'),         # 32-bit unsigned int, 0 to ~4.3 billion
+    STNID_CN: npdtype('S10'),     
+    DIR_CN: npdtype  
+}
+
+STN_DESC_CN = 'description'
+STN_LAT_CN = 'latitude'
+STN_LON_CN = 'longitude'
+STN_GEOM_CN = 'geometry'
+STN_FIELDS = [
+    SOURCE_CN, STNID_CN, DIR_CN, STN_LAT_CN, STN_LON_CN, 
+    STN_DESC_CN, STN_GEOM_CN
 ]
+STN_DTYPES = deepcopy(COMMON_DTYPES)
+STN_DTYPES[STN_DESC_CN] = npdtype('U')
+STN_DTYPES[STN_LAT_CN] = npdtype('f8')
+STN_DTYPES[STN_LON_CN] = npdtype('f8')
+STN_DTYPES[STN_GEOM_CN] = LineString
+STN_INDEX_CNS = [SOURCE_CN, STNID_CN, DIR_CN]
 
+DATE_CN = 'date'
+V_CNS = {}
+for vehclass in ['TOT', 'CAR', 'BUS', 'TRK']:
+    for tp in TPS:
+        V_CNS[f'{vehclass}_PER_{tp}'] = f'v{vehclass.lower()}_{tp.lower()}per'
+        V_CNS[f'{vehclass}_PKHR_{tp}'] = f'v{vehclass.lower()}_{tp.lower()}pkhr'
+    V_CNS[f'{vehclass}_WKDAY'] = f'v{vehclass.lower()}_weekday'
+    V_CNS[f'{vehclass}_WKEND'] = f'v{vehclass.lower()}_weekend'
+# Add in the maximum count (total only)
+V_CNS['TOT_95TH15MIN'] = 'vtot_95th15min'
+V_CNS['TOT_98TH15MIN'] = 'vtot_98th15min'
+V_CNS['TOT_MAX15MIN'] = 'vtot_max15min'
 
-OPPOSITE_DIR = {
-    'NB': 'SB',
-    'EB': 'WB',
-    'SB': 'NB',
-    'WB': 'EB'
-}
-
-CRS = 'EPSG:4326'
-
-
-STN_DTYPES = {
-    SOURCE: str,
-    STN_ID: str,
-    DIR: str,
-    DESC: str,
-    LAT: np.float64,
-    LON: np.float64,
-}
-
-CNT_DTYPES = {
-    SOURCE: str,
-    COUNT_ID: str,
-    STN_ID : str,
-    DIR: str,
-    CNT_CAR: np.int64,
-    CNT_BUS: np.int64,
-    CNT_STRAIGHTTRK: np.int64,
-    CNT_1TRAILERTRK: np.int64,
-    CNT_MULTITRAILERTRK: np.int64,
-    CNT_TRUCK: np.int64,
-    CNT_HEAVY: np.int64,
-    CNT_TOTAL: np.int64,
-}
+CNT_INDEX_COLS = [SOURCE_CN, STNID_CN, DIR_CN, DATE_CN]
