@@ -548,7 +548,7 @@ def match_directed_lines(
                     "bearing_b": np.nan,
                     "angle_difference": np.nan,
                     "a_coverage_fraction": np.nan,
-                    "min_coverage_fraction": rev_min_coverage,
+                    "min_coverage_fraction": np.nan,
                     "b_coverage_fraction": np.nan,
                     "distance_score": np.nan,
                     "angle_score": np.nan,

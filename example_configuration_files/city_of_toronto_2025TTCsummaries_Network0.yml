@@ -130,8 +130,6 @@ link_classification_defs:
     attr: vdf
     values: [90]
 
-screenlines_fp: "S:\\Model Runs\\SummaryToolsSupport\\screenline_definitions.shp"
-
 # The following outlines zone ranges, based on the zone number
 # Format is a dictionary where each item is a sub-dictionary (defined as follows)  
 #   the key is the label
