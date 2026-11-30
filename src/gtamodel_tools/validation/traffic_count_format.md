@@ -26,49 +26,84 @@ envisioned that more data count sources can be included at a later date.
 
 |   Field Name  | Field Type | Description |
 | ------------- | ---------- | ----------- |
-| source        | text(8)   | Count source |
-| station_id    | text(10)   | Unique ID describing count station, see below for details
+| source        | text(4)    | Count source (see below for possible codes) |
+| station_id    | text(10)    | Unique ID describing count station |
 | direction     | text(2)    | Cartesian direction |
-| description   | text(50)   | Text description of location
-| longitude     | Float      | Longitude coordinates of count station, EPSG:4326
-| latitude      | Float      | Latitude coordinates of count station, EPSG:4326
-| geometry      | shapely.LineString | Centreline of the road link on which count station is located, , EPSG:4326
+| description   | Unicode    | Text description of location
+| longitude     | Float      | Longitude coordinates of count station, EPSG:4326 |
+| latitude      | Float      | Latitude coordinates of count station, EPSG:4326 |
+| geometry      | shapely.LineString | Centreline of the road link on which count station is located, , EPSG:4326 |
 
- 
+The combination of `source`, `station_id` and `direction` form a unique key to the station. 
+
+
 ### Count table
 
-|    Field Name     |      Field Type   | Description |
-| ----------------- | ----------------- | ----------- |
-| count_id          | text(12)          | Unique id of traffic count record, see below for details
-| 
-| station_id        | text(10)          | Count station id, links to stations table, see below for details
-| direction         | str(2)            | one of 'NB', 'EB', 'SB' or 'WB'
-| date              | datetime.date     | Count date -- Set to Jan 1st of the year for cordon counts
-| time_start        | datetime.time     | Start time of count interval (inclusive)
-| time_end          | datetime.time     | End time of count interval (exclusive)
-| vol_passenger     | int               | Counted volume of light (passenger) vehicles            
-| vol_buses         | int               | Counted volume of buses            
-| vol_straighttruck | int               | Counted volume of straight trucks            
-| vol_singletrailer | int               | Counted volume of trucks with a single trailer
-| vol_multitrailer  | int               | Counted volume of trucks with multiple trailers
-| vol_truck         | int               | Counted volume of all trucks
-| vol_heavy         | int               | Counted volume of heavy vehicles (trucks + buses)
-| vol_total         | int               | Counted volume of all vehicles
+|    Field Name   | Field Type | Description |
+| --------------- | ---------- | ----------- |
+| source          | text(12)   | Unique id of traffic count record, see below for details |
+| station_id      | text(10)   | Count station id, links to stations table, see below for details |
+| direction       | str(2)     | one of 'NB', 'EB', 'SB' or 'WB' |
+| date            | str        | Count date -- Set to Jan 1st of the year for cordon counts |
+| vtot_amper      | float(4)   | 
+| vtot_ampkhr     | float(4)   | 
+| vtot_mdper      | float(4)   | 
+| vtot_mdpkhr     | float(4)   | 
+| vtot_pmper      | float(4)   | 
+| vtot_pmpkhr     | float(4)   | 
+| vtot_evper      | float(4)   | 
+| vtot_evpkhr     | float(4)   | 
+| vtot_onper      | float(4)   | 
+| vtot_onpkhr     | float(4)   | 
+| vtot_weekday    | float(4)   | 
+| vtot_weeken'    | float(4)   | 
+| vcar_amper      | float(4)   | 
+| vcar_ampkhr     | float(4)   | 
+| vcar_mdper      | float(4)   | 
+| vcar_mdpkhr     | float(4)   | 
+| vcar_pmper      | float(4)   | 
+| vcar_pmpkhr     | float(4)   | 
+| vcar_evper      | float(4)   | 
+| vcar_evpkhr     | float(4)   | 
+| vcar_onper      | float(4)   | 
+| vcar_onpkhr     | float(4)   | 
+| vcar_weekday    | float(4)   | 
+| vcar_weekend    | float(4)   | 
+| vbus_amper      | float(4)   | 
+| vbus_ampkhr     | float(4)   | 
+| vbus_mdper      | float(4)   | 
+| vbus_mdpkhr     | float(4)   | 
+| vbus_pmper      | float(4)   | 
+| vbus_pmpkhr     | float(4)   | 
+| vbus_evper      | float(4)   | 
+| vbus_evpkhr     | float(4)   | 
+| vbus_onper      | float(4)   | 
+| vbus_onpkhr     | float(4)   | 
+| vbus_weekday    | float(4)   | 
+| vbus_weekend    | float(4)   | 
+| vtrk_amper      | float(4)   | 
+| vtrk_ampkhr     | float(4)   | 
+| vtrk_mdper      | float(4)   | 
+| vtrk_mdpkhr     | float(4)   | 
+| vtrk_pmper      | float(4)   | 
+| vtrk_pmpkhr     | float(4)   | 
+| vtrk_evper      | float(4)   | 
+| vtrk_evpkhr     | float(4)   | 
+| vtrk_onper      | float(4)   | 
+| vtrk_onpkhr     | float(4)   | 
+| vtrk_weekday    | float(4)   | 
+| vtrk_weekend    | float(4)   | 
+| vtot_95th15min  | float(4)   | 95th percentile observed 15-minute count volume. Primarily used to assess road capacities. |
+| vtot_98th15min  | float(4)   | 98th percentile observed 15-minute count volume. Primarily used to assess road capacities. |
+| vtot_max15min   | float(4)   | Maximum observed 15-minute count volume. Primarily used to assess road capacities. |
 
+
+
+The combination of `source`, `station_id`, `direction` and `date` form a 
+unique key to the station. 
+
+Using floats for all counts as they include NaNs.
 ### Vehicle Types
-
-**FWHA classes of vehicle types:**
-- vol_passenger: fwha1(motorbike) + fwha2(cars) + fhwa3(pickups)
-- vol_buses: fwha4(buses)
-- vol_straighttruck: fwha5 + fwha6 + fwha7
-- vol_singletrailer: fwha8 + fwha9 + fwha10
-- vol_multitrailer: fwha11 + fwha12 + fwha13
-
-**Aggregate vehicle classes:**
-- vol_truck: vol_straight_truck + vol_single_trailer + vol_single_trailer
-- vol_heavy: vol_truck + vol_buses (or all - vol_passenger)
-- vol_total: all vehicles (vol_passenger + vol_heavy)
-
 
 ### Data Sources
 
@@ -83,12 +118,6 @@ Cordon count data: The 4 digit year is appended to the back of cordon counts
 Other data sources:
 - TMBK: Toronto Midblock vcounts
 
-### Station IDs
-
-To ensure uniqueness, station IDS are defined as follows:
-- Cordon count:
-    - Cordon count station (in region), without the direction label
-- City of Toronto Midblock Vehicle Speed, Volume and Classification Counts
 
 ### Count IDs
 

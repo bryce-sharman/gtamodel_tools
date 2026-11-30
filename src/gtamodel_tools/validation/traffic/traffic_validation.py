@@ -8,7 +8,7 @@ import pandas as pd
 from typing import Hashable, List, Tuple
 
 import gtamodel_tools.enums.validation.traffic.cordon_counts as en_cc
-import gtamodel_tools.enums.validation.traffic.toronto as en_tocnts
+import gtamodel_tools.enums.validation.traffic.toronto_midblock_counts as en_tocnts
 import gtamodel_tools.enums.validation.traffic.traffic as en_traffic
 
 
