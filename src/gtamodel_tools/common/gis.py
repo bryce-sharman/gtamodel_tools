@@ -14,8 +14,8 @@ def areal_apportionment(
         from_gdf: gpd.GeoDataFrame, 
         to_gdf: gpd.GeoDataFrame, 
         columns: list[str] | None=None, 
-        tolerance: float=0.01
-    ) -> pd.DataFrame:
+        method: str="from_area"
+    ) -> tuple[pd.DataFrame, gpd.GeoDataFrame]:
     """ Uses Areal apportionment to transfer data between zone systems.
 
     Areal apportionment assumes that where people live and work is evenly
@@ -24,109 +24,163 @@ def areal_apportionment(
     
     Args:
     from_gdf: geopandas.GeoDataFrame
-        Shape and data to transfer to other geometry system.
+        Shape and attribute data to transfer to other geometry system.
 
     to_gdf: geopandas.GeoDataFrame
-        Geomtries to which data will be attributed.
+        Geomtries to which attribute data will be apportioned.
 
     columns: 
         If defined, specifies the attributes in from_gdf that are to be 
         apportioned. If None then all columns will be apportioned. 
         Default is None.
 
-    tolerance:
-        Defines the minimum overlap proportion between two zone that will used 
-        to signify an overlap between zones between the from_gdf and to_gdf
-        geometries. Overlaps of less than this will be ignored.
+    method:
+        Defines how attributes are apportioned from from_gdf to to_gdf.
+        Either "from_area" or "overlap_area".
+        - from_area: Scales attribute by overlay area divided by area of 
+          from_gdf record. Using this approach asserts consistent
+          density across from_gdf records. If the to_gdf does not completely 
+          overlap with the from_gdf then the transferred attribute totals will 
+          be less than the total in from_gdf.
+        - overlap_area: Scales attribute by overlay area divided by area
+          of from_gdf record that is matched with any to_gdf record. 
+          Using this approach will keep a consistent total in each from_gdf
+          record. If the to_gdf does not completely overlap with the
+          from_gdf then the transferred attribute totals will be same, 
+          increasing the density of that attribute.
         
     Returns:
     pd.DataFrame
         DataFrame containg `to_gdf` with apportioned 
         attributes from `from_gdf`. The apportioned columns are represented as 
-        floating point numbers. If desired, the gis.data.round_to_totals
+        floating point numbers. If desired, the 
+        gtamodel_tools.common.gis.data.round_to_totals
         function can be used to convert to integers based on regional totals. 
+
+    gpd.GeoDataFrame
+        Underlying GeoDataFrame containing area proportions and attribes.
+        This is provided to allow for a more detailed understanding of the 
+        areal apportionment results. This GeoDataFrame represents the union
+        of the `from_gdf` and `to_gdf` GeoDataFrames.
+
+        The index is a Pandas.MultiIndex containing the indes of the input
+        `from_gdf` and `to_gdf` GeoDataFrames. 
     
+        Additional columns include:
+        - [columns]: output value for each attribute for union geometry
+        - __FROM_AREA: area of `from_gdf` geometry
+        - __UNION_AREA: overlap area between `from_gdf` and `to_gdf' geometries
+        - __REMAINING_AREA: (only for overlap_area method)
+            The sum of all areas from `from_gdf` geometry that overlap with
+            any 'to_gdf' geometry.
+        - [columns]_from: the attribute value in `from_gdf`
+        - geometry: geometry of each overlap between a `from_gdf` and 
+            `to_gdf` geometries.
     """
+
     # Reserved names
     from_index_col = '__FROM_INDEX'
     to_index_col = '__TO_INDEX'
     from_area_col = '__FROM_AREA'
     union_area_col = '__UNION_AREA'
-    union_proparea_col = '__UNION_PROPAREA'
-    reserved_cols = [from_index_col, to_index_col, from_area_col, 
-                     union_area_col, union_proparea_col] 
+    union_rmn_fromarea_col = '__REMAINING_AREA'
+    reserved_cols = [
+        from_index_col, to_index_col, from_area_col, union_area_col, 
+        union_rmn_fromarea_col
+    ] 
 
+    # Input processing and validation
     if not columns:
-        columns = from_gdf.columns.difference([GPD_GEOM_COL])
+        columns = from_gdf.columns.drop(GPD_GEOM_COL).to_list()
     if not from_gdf.index.is_unique or not to_gdf.index.is_unique:
-        raise AttributeError("Both 'from_gdf' and 'to_gdf' GeoDataFrames "
-                             "must have unique indices.")
+        raise AttributeError(
+            "Both 'from_gdf' and 'to_gdf' GeoDataFrames "
+            "must have unique indices."
+        )
     for colname in reserved_cols:
         if colname in from_gdf.columns or colname in to_gdf.columns:
-            raise AttributeError("The following column names are reserved: "
-                                 f"{', '.join(reserved_cols)}")
-        
-    # Check that the CRS's match and that they are a projected coordinate system
+            raise AttributeError(
+                "The following column names are reserved: "
+                f"{', '.join(reserved_cols)}"
+            )        
     if from_gdf.crs != to_gdf.crs:
         raise AttributeError(
-            "CRS must match between from_gdf and to_gdf inputs.")
+            "CRS must match between from_gdf and to_gdf inputs."
+        )
+    if from_gdf.crs is None or to_gdf.crs is None:
+        raise AttributeError(
+            "Both from_gdf and to_gdf must have a defined CRS."
+        )
     if not from_gdf.crs.is_projected:
         raise AttributeError(
-            "CRS must be a projected coordinate system.")
+            "CRS must be a projected coordinate system."
+        )
+    if method not in["from_area", "overlap_area"]:
+        raise ValueError(
+            "Method must be either 'from_area' or 'overlap_area'"
+        )
     
-    # Work on a copy of original to_gdf, allowing us to keep the original
-    # for the end.
-    to_gdf2 = to_gdf.copy()
-
     # Do a union operation to split geometries based on any overlaps
     # Unfortunately the geopandas.GeoSeries.overlay operation does not keep the 
     # index of the two dataframes. Hence reset the index first.
-    from_gdf = from_gdf.reset_index(names=from_index_col)
-    to_gdf2 = to_gdf2.reset_index(names=to_index_col)
-    union = from_gdf.overlay(to_gdf2, how="union", keep_geom_type=False)
-    union[union_area_col] = union[GPD_GEOM_COL].area
+    from_gdf = from_gdf.copy()
+    from_gdf[from_area_col] = from_gdf[GPD_GEOM_COL].area
+    union = from_gdf.reset_index(names=from_index_col).overlay(
+        to_gdf.reset_index(names=to_index_col), 
+        how="union", 
+        keep_geom_type=False
+    )
+    # Only keep overlapped regions 
+    union2 = union.loc[
+        ~pd.isna(union[from_index_col]) & 
+        ~pd.isna(union[to_index_col])
+    ]
+    # Due to NaNs, the index dtype may have changed during the overlap
+    # operation. Convert back now that we've filtered to the desired area.
+    union2[from_index_col] = union2[
+        from_index_col].astype(from_gdf.index.dtype)
+    union2[to_index_col] = union2[
+        to_index_col].astype(to_gdf.index.dtype)
+    union2[union_area_col] = union2[GPD_GEOM_COL].area
 
-    # Remove union geometries with areas below the tolerance.
-    # Note that in doing an "inner" join in the merge operation we are
-    # removing any geometry outside of the from_gdf, 
-    # which is okay as there is no info to transfer.
-    from_area = union.groupby(from_index_col)[union_area_col].sum()
-    from_area.name = from_area_col
-    union2 = union.merge(
-        from_area, how="inner", left_on=from_index_col, right_index=True)
-    union2[union_proparea_col] = union2[union_area_col] / union2[from_area_col]
-    if len(union2) > len(union):
-        raise RuntimeError("Length increase after from_area merge.")
-    union2 = union2.loc[union2[union_proparea_col] >= tolerance]
+    # Warn user about records in from_gdf that are not in the match
+    test = union2.groupby(from_index_col)[columns[0]].sum()
+    lost_from_gdf = from_gdf.index.difference(test.index)
+    if len(lost_from_gdf) > 0:
+        print("There was no overlap to the following records in from_gdf:")
+        print(from_gdf.loc[lost_from_gdf].drop(
+                [GPD_GEOM_COL, from_area_col], axis=1)
+             )
+    # Scale the value of all columns by the area proportion.
+    if method == "overlap_area":
+        len_union2 = len(union2)
+        union2_rmfrmarea = union2.groupby(
+            from_index_col)[union_area_col].sum()
+        union2_rmfrmarea.name = union_rmn_fromarea_col
+        union2 = union2.merge(
+            union2_rmfrmarea, 
+            left_on=from_index_col, 
+            right_index=True
+        )
+        if len(union2) != len_union2:
+            raise RuntimeError(
+                "Length change after remaining from_area merge.")
+        denom_col = union_rmn_fromarea_col
+    else:
+        denom_col = from_area_col
 
-    # At this point we have filtered out all union geographies not in the 
-    # from_gdf and all slivers. Recalculate the remaining area by 
-    # from_gdf geometry. This assumes that any attribute is distributed evenly
-    # in remaining geometries and is 0 is all removed slivers.
-    # Then recalculate the area proportions.
-    union2 = union2.drop([from_area_col, union_proparea_col], axis=1)
-    from_area = union2.groupby(from_index_col)[union_area_col].sum()
-    from_area.name = from_area_col
-    union3 = union2.merge(
-        from_area, how="inner", left_on=from_index_col, right_index=True)
-    if len(union3) != len(union2):
-        raise RuntimeError("Should not have length change when recalculating "
-                           "area proportions.")
-    union3[union_proparea_col] = union3[union_area_col] / union3[from_area_col]
-
-    # Remove geometries outside of to_gdf. 
-    # Note that we've already removed outside of from_gdf
-    union3 = union3.loc[~pd.isna(union3[to_index_col])]
-
-    # Scale the value of all columns by the area proportion, then use pivot 
-    # table to sum to to_gdf geometries. Finally, make sure the final index has 
-    # all the zones of the orginal to_gdf.
     for col in columns:
-        union3[col] = union3[col] * union3[union_area_col] / union3[from_area_col]
-    final_df = union3.groupby(to_index_col)[columns].sum()
-    final_df.index.name = to_gdf.index.name
-    final_df = final_df.reindex(to_gdf.index, fill_value=0.0)
-    return final_df.sort_index()
+        union2[f'{col}_from'] = union2[col]
+        union2[col] = union2[col] * union2[union_area_col] / union2[denom_col]
+
+    # Sum to to_gdf geometries and clean to output. 
+    # Make sure the final index has all the zones of the orginal to_gdf.
+    to_df = union2.groupby(to_index_col)[columns].sum()
+    to_df.index.name = to_gdf.index.name
+    to_df = to_df.reindex(to_gdf.index, fill_value=0.0)
+
+    union2 = union2.set_index([from_index_col, to_index_col])
+    return to_df.sort_index(), union2
 
 
 def prepare_gdf_for_count_processing(
