@@ -31,6 +31,14 @@ def to_gdf_1_path(testdata_path) -> Path:
 
 
 @pytest.fixture
+def to_gdf_2_path(testdata_path) -> Path:
+    """ 
+    Using the superzone definitions as the polygon system to project from. 
+    """
+    return testdata_path / "Areal_tests" / "Areal_test_2.shp"
+
+
+@pytest.fixture
 def from_gdf(from_gdf_path):
     gdf = gpd.read_file(from_gdf_path)
     gdf.to_clipboard()
@@ -47,6 +55,13 @@ def to_gdf_1(to_gdf_1_path):
     return gdf
 
 
+@pytest.fixture
+def to_gdf_2(to_gdf_2_path):
+    gdf = gpd.read_file(to_gdf_2_path)
+    gdf = gdf.set_index('id')
+    return gdf
+
+
 def test_areal_apportionment_inv_crs(from_gdf, to_gdf_1):
     """ Test with an invalid (non-projected) CRS. """
     test_from_gdf = deepcopy(from_gdf)  
@@ -56,8 +71,8 @@ def test_areal_apportionment_inv_crs(from_gdf, to_gdf_1):
     with pytest.raises(AttributeError, 
                        match='CRS must be a projected coordinate system.'    
         ):
-        test_res = areal_apportionment(
-            test_from_gdf, test_to_gdf, tolerance=0.1)
+        _, _ = areal_apportionment(
+            test_from_gdf, test_to_gdf)
 
 
 def test_areal_apportionment_diff_crs(from_gdf, to_gdf_1):
@@ -70,23 +85,78 @@ def test_areal_apportionment_diff_crs(from_gdf, to_gdf_1):
             AttributeError, 
             match='CRS must match between from_gdf and to_gdf inputs.'    
     ):
-        test_res = areal_apportionment(
-            test_from_gdf, test_to_gdf, tolerance=0.1)
+        _, _ = areal_apportionment(
+            test_from_gdf, test_to_gdf)
+
 
 def test_areal_apportionment_intindex_togdf1(from_gdf, to_gdf_1):
     test_from_gdf = deepcopy(from_gdf)
     test_from_gdf = test_from_gdf.set_index('id_int')
     test_from_gdf = test_from_gdf.drop('id_str', axis=1)
-    test_from_gdf.to_clipboard()
-    test_res = areal_apportionment(test_from_gdf, to_gdf_1, tolerance=0.1)
+    to_gdf_app, union = areal_apportionment(test_from_gdf, to_gdf_1)
 
-    target_pop = test_from_gdf.loc[2]['population'] \
-            * to_gdf_1.loc[1].geometry.area \
-                / test_from_gdf.loc[2].geometry.area
-    ref_res = pd.DataFrame(
+    # There's only one element in to_gdf_1
+    ts = union.iloc[0]
+    exp_pop = ts['population_from'] * ts['__UNION_AREA'] / ts['__FROM_AREA']
+    ref_df = pd.DataFrame(
         index=pd.Index([1], name='id'),
         columns=['population'],
-        data=[target_pop]
+        data=[exp_pop]
     )
-    tm.assert_frame_equal(test_res, ref_res)
+    tm.assert_frame_equal(to_gdf_app, ref_df)
 
+
+def test_areal_apportionment_strindex_togdf1(from_gdf, to_gdf_1):
+    test_from_gdf = deepcopy(from_gdf)
+    test_from_gdf = test_from_gdf.set_index('id_str')
+    test_from_gdf = test_from_gdf.drop('id_int', axis=1)
+    to_gdf_app, union = areal_apportionment(test_from_gdf, to_gdf_1)
+
+    # There's only one element in to_gdf_1
+    ts = union.iloc[0]
+    exp_pop = ts['population_from'] * ts['__UNION_AREA'] / ts['__FROM_AREA']
+    ref_df = pd.DataFrame(
+        index=pd.Index([1], name='id'),
+        columns=['population'],
+        data=[exp_pop]
+    )
+    tm.assert_frame_equal(to_gdf_app, ref_df)
+
+
+def test_areal_apportionment_togdf2_fromarea(from_gdf, to_gdf_2):
+    test_from_gdf = deepcopy(from_gdf)
+    test_from_gdf = test_from_gdf.set_index('id_int')
+    test_from_gdf = test_from_gdf.drop('id_str', axis=1)
+    to_gdf_app, union = areal_apportionment(
+        test_from_gdf, to_gdf_2, method='from_area')
+    exp_pop = 0.0
+    for _, row in union.iterrows():
+        exp_pop += row['population_from'] * \
+            row['__UNION_AREA'] / row['__FROM_AREA']
+    # There's only one element in to_gdf_2
+    ref_df = pd.DataFrame(
+        index=pd.Index([1], name='id'),
+        columns=['population'],
+        data=[exp_pop]
+    )
+    tm.assert_frame_equal(to_gdf_app, ref_df)
+
+
+def test_areal_apportionment_togdf2_overlaparea(from_gdf, to_gdf_2):
+    test_from_gdf = deepcopy(from_gdf)
+    test_from_gdf = test_from_gdf.set_index('id_int')
+    test_from_gdf = test_from_gdf.drop('id_str', axis=1)
+    to_gdf_app, union = areal_apportionment(
+        test_from_gdf, to_gdf_2, method='overlap_area')
+
+    exp_pop = 0.0
+    for _, row in union.iterrows():
+        exp_pop += row['population_from']
+
+    # There's only one element in to_gdf_2
+    ref_df = pd.DataFrame(
+        index=pd.Index([1], name='id'),
+        columns=['population'],
+        data=[exp_pop]
+    )
+    tm.assert_frame_equal(to_gdf_app, ref_df)
